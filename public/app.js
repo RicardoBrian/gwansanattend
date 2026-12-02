@@ -2,22 +2,24 @@
  * 출결 관리 — 화면.
  *
  * 흐름: 구글 로그인 → 허용된 계정인지 확인 → 내 반이 없으면 반 등록
- *       → 탭(출결 기록 · 신고서 · 명렬표 · 설정 · 관리)
+ *       → 탭(출결 기록 · 신고서 출력) + 머리글 아이콘(명렬표 · 설정 · 관리)
+ *
+ * 출결 기록 하나 = 신고서 한 장(entries). 기록에 신고서 칸이 모두 있고, 신고서는 그것을 그대로 그린다.
  *
  * 데이터는 Firestore onSnapshot으로 구독한다. 다른 기기(폰)에서 고친 내용이
  * 새로고침 없이 바로 반영되고, 화면은 "상태 → 다시 그리기" 한 방향으로만 간다.
  */
-import { CONFIGURED } from './firebase-config.js?v=2612020615';
-import * as store from './store.js?v=2612020615';
-import { renderSheet } from './form.js?v=2612020615';
-import { decodeCsv, parseRoster, TEMPLATE } from './csv.js?v=2612020615';
+import { CONFIGURED } from './firebase-config.js?v=2612020717';
+import * as store from './store.js?v=2612020717';
+import { renderSheet } from './form.js?v=2612020717';
+import { decodeCsv, parseRoster, TEMPLATE } from './csv.js?v=2612020717';
 import { nextSchoolDay,
   today, shortLabel, countSchoolDays, offReason, addDays, isDateStr, schoolYearOf, HOLIDAYS, nowHour,
-} from './dates.js?v=2612020615';
+} from './dates.js?v=2612020717';
+import { CONFIRM_METHODS } from './model.js?v=2612020717';
 import {
-  KINDS, ITEM_KEYS, CONFIRM_METHODS,
-  needsReport, typeLabel, periodParts, joinPeriod, periodLabel, emptyRecord, normalizeRecord, emptyReport, reportFromRecords, groupForReports, reportPatchFromRecords, joinsReport,
-} from './model.js?v=2612020615';
+  KIND_KEYS, ENTRY_CAUSES, hasSheet, emptyEntry, spanOf, autoPaper, summary, canJoin, joinEntries, needsWork, validateEntry,
+} from './entry.js?v=2612020717';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -27,19 +29,19 @@ const S = {
   user: null, admin: false,
   classes: [], cls: null,
   coteachers: [],       // 이 반을 함께 맡은 담임들(이름·도장)
-  students: [], records: [], reports: [],
+  students: [], entries: [],
   tab: 'records',
   month: today().slice(0, 7), // 'YYYY-MM' 또는 'all'
   filterNo: '', todoOnly: false,
-  recSel: new Set(),    // 신고서로 묶을 기록 선택
-  printSel: new Set(),  // 신고서 선택(출력)
-  focus: null,          // PC: 왼쪽에서 고른 출결 기록 — 오른쪽에서 그 신고서를 고친다
+  printTodo: true,      // 신고서 출력 탭: 출력 전만
+  printSel: new Set(),  // 신고서 출력 탭에서 고른 기록
+  focus: null,          // 지금 고치는 기록 id ('new' = 새 기록)
   unsubs: [],
   adminOnly: false,
   requests: [],         // 관리자: 승인 대기 신청
   myRequest: null,      // 담임: 새 학년도 반 신청(대기 중)
   authUnsubs: [],       // 로그인 단위 구독(내 신청서, 관리자 신청 목록) — 반을 바꿔도 유지
-  loaded: { students: false, records: false, reports: false },
+  loaded: { students: false, entries: false },
 };
 
 const CLASS_KEY = 'gwansanattend.classId';
@@ -79,6 +81,7 @@ document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if (!$('modal').classList.contains('hidden')) closeModal();
   else if (E && !E.inline) closeEditor();
+  else if (E?.inline && !e.target.closest?.('input, textarea, select')) closeEditor();
 });
 
 {
@@ -88,9 +91,6 @@ document.addEventListener('keydown', e => {
   setDark(saved ? saved === '1' : !!window.matchMedia?.('(prefers-color-scheme: dark)').matches);
   $('darkToggle').onclick = () => setDark(!document.body.classList.contains('dark'));
 }
-
-/** 유형 고르기 순서: 신고서를 쓰는 것부터 */
-const TYPE_ORDER = ['질병', '출석인정', '미인정', '기타'];
 
 const studentLabel = s => `${s.no}번 ${s.name}`;
 const byNo = no => S.students.find(s => s.no === no);
@@ -117,11 +117,6 @@ function stampFor(teacherName) {
   return (hit || all.find(t => t.email === me()))?.stamp || '';
 }
 
-function rangeLabel(r) {
-  if (r.kind === '결석' && r.end && r.end !== r.start) return `${shortLabel(r.start)}~<br>${shortLabel(r.end)}`;
-  return shortLabel(r.start);
-}
-
 // ── 시작 ───────────────────────────────────────────
 
 if (!CONFIGURED) {
@@ -142,7 +137,7 @@ function syncNav() {
   $('navAdmin').classList.toggle('has-dot', n > 0);
   $('navAdmin').dataset.tip = n ? `관리 (승인 대기 ${n})` : '관리';
 }
-for (const id of ['navStudents', 'navSettings', 'navAdmin']) $(id).onclick = () => { S.tab = $(id).dataset.go; render(); };
+for (const id of ['navStudents', 'navSettings', 'navAdmin']) $(id).onclick = () => { if (leaveEditor()) { S.tab = $(id).dataset.go; render(); } };
 $('navHome').onclick = () => { if (S.cls) { S.tab = 'records'; render(); } };
 
 $('btnLogout').onclick = async () => {
@@ -349,9 +344,10 @@ function stopWatching() {
 function enterClass(c, tab) {
   stopWatching();
   S.cls = c;
-  S.students = []; S.records = []; S.reports = []; S.coteachers = [];
-  S.loaded = { students: false, records: false, reports: false };
-  S.printSel.clear(); S.recSel.clear();
+  S.students = []; S.entries = []; S.coteachers = [];
+  S.loaded = { students: false, entries: false };
+  S.printSel.clear();
+  if (E) closeEditor(true);
   if (tab) S.tab = tab;
   try { localStorage.setItem(CLASS_KEY, c.id); } catch {}
   $('classPill').textContent = `${c.grade}학년 ${c.cls}반`;
@@ -370,8 +366,7 @@ function enterClass(c, tab) {
     }, onErr),
     store.watchCoteachers(c.id, list => { S.coteachers = list; render(); }, onErr),
     store.watchSub(c.id, 'students', list => { S.students = list.sort((a, b) => a.no - b.no); S.loaded.students = true; render(); }, onErr),
-    store.watchSub(c.id, 'records', list => { S.records = list; S.loaded.records = true; render(); }, onErr),
-    store.watchSub(c.id, 'reports', list => { S.reports = list; S.loaded.reports = true; render(); }, onErr),
+    store.watchSub(c.id, 'entries', list => { S.entries = list.map(e => ({ ...e, ...spanOf(e) })); S.loaded.entries = true; syncEditorFromSnapshot(); render(); }, onErr),
   );
   render();
 }
@@ -379,23 +374,18 @@ function enterClass(c, tab) {
 // ── 메인 화면 ───────────────────────────────────────
 
 /**
- * PC(넓은 화면)에서는 출결 기록과 신고서를 한 화면에 나란히 보여 준다 — 탭을 오갈 필요 없이
- * 왼쪽 기록에서 고른 신고서가 오른쪽에 바로 뜬다. 좁은 화면(폰·태블릿)은 탭 그대로.
+ * PC(넓은 화면)에서는 목록 오른쪽 칸에서 기록(=신고서)을 바로 고친다. 칸 폭은 경계선을 끌어 바꾼다.
+ * 좁은 화면(폰·태블릿)은 누르면 전체 화면으로 연다.
  */
 const WIDE = window.matchMedia('(min-width: 1200px)');
-WIDE.addEventListener('change', () => render());
+WIDE.addEventListener('change', () => { if (E) closeEditor(true); render(); });
 
 const TABS = [
   ['records', '출결 기록'],
-  ['reports', '신고서'],
+  ['print', '신고서 출력'],
 ];
 /** 머리글 아이콘으로 여는 곳: 탭 줄 아래 제목만 */
 const SECTION = { students: '명렬표', settings: '설정', admin: '관리' };
-
-/** 아직 만들지 않은 신고서 장수(이어진 기록은 한 장) — 탭 배지와 안내 문구가 같은 숫자를 쓴다 */
-function todoCount() {
-  return groupForReports(liveRecords(), offDays()).length;
-}
 
 let renderQueued = false;
 function render() {
@@ -410,26 +400,22 @@ function render() {
       return;
     }
     const y = window.scrollY;
-    const n = todoCount();
-    const wide = WIDE.matches;
-    if (wide && S.tab === 'reports') S.tab = 'records';
-    const tabs = TABS
-      .filter(([k]) => !(wide && k === 'reports'))
-      .map(([k, label]) => [k, wide && k === 'records' ? '출결 · 신고서' : label]);
-    const badgeOn = wide ? 'records' : 'reports';
-    const split = wide && S.tab === 'records';
+    const n = unprinted().length;
+    const split = WIDE.matches && (S.tab === 'records' || S.tab === 'print');
     document.body.classList.toggle('split-on', split);
     $('sidePane').classList.toggle('hidden', !split);
+    $('paneGrip').classList.toggle('hidden', !split);
     if (!split && E?.inline) { E = null; S.focus = null; }
     app.innerHTML = `
-      <div class="tabs">${tabs.map(([k, label]) => `
-        <button class="tab ${S.tab === k ? 'on' : ''}" data-tab="${k}" aria-selected="${S.tab === k}">${label}${k === badgeOn && n ? ` <span class="badge" title="아직 만들지 않은 신고서">${n}</span>` : ''}</button>`).join('')}
+      <div class="tabs">${TABS.map(([k, label]) => `
+        <button class="tab ${S.tab === k ? 'on' : ''}" data-tab="${k}" aria-selected="${S.tab === k}">${label}${k === 'print' && n ? ` <span class="badge" title="아직 출력하지 않은 신고서">${n}</span>` : ''}</button>`).join('')}
       </div>
       ${SECTION[S.tab] ? `<h1 class="page-title">${SECTION[S.tab]}</h1>` : ''}
       <div id="tabBody"></div>`;
-    app.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; render(); });
+    app.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; S.printSel.clear(); render(); });
     const body = $('tabBody');
-    ({ records: renderRecordsTab, reports: renderReports, students: renderStudents, settings: renderSettings, admin: renderAdmin })[S.tab](body);
+    ({ records: renderRecords, print: renderPrint, students: renderStudents, settings: renderSettings, admin: renderAdmin })[S.tab](body);
+    if (split) renderSide();
     window.scrollTo(0, y);
   });
 }
@@ -486,669 +472,290 @@ function studentOptions(selected, includeName) {
   return `<option value="">학생 선택</option>${opts.join('')}`;
 }
 
-// ── 출결 기록 탭 ─────────────────────────────────────
+// ── 출결 기록 (기록 하나 = 신고서 한 장) ─────────────────
 
-/** 신고서가 지워졌는데 기록에 연결 표시만 남은 경우(연결 해제가 거절됐을 때)는 "신고서 없음"으로 본다 */
-function liveRecords() {
-  if (!S.loaded.reports) return S.records;
-  const ids = new Set(S.reports.map(p => p.id));
-  return S.records.map(r => (r.reportId && !ids.has(r.reportId) ? { ...r, reportId: null } : r));
+const LS = { pane: 'gwansanattend.paneW', form: 'gwansanattend.formW', notice: 'gwansanattend.v2notice' };
+const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, String(v)); } catch {} };
+const lsDel = k => { try { localStorage.removeItem(k); } catch {} };
+
+const inView = e => inMonth(e.start, e.end) && (!S.filterNo || e.no === +S.filterNo);
+const byDate = (a, b) => (a.start || '').localeCompare(b.start || '') || a.no - b.no;
+/** 아직 출력하지 않은 신고서(질병·출석인정 기록) — 탭 배지 */
+const unprinted = () => S.entries.filter(e => hasSheet(e) && !e.printedOn);
+
+function entryDateLabel(e) {
+  if (!e.start) return '';
+  return e.start === e.end ? shortLabel(e.start) : `${shortLabel(e.start)}~<br>${shortLabel(e.end)}`;
+}
+
+const ICON = (id, n = 12) => `<svg width="${n}" height="${n}"><use href="#ic-${id}"/></svg>`;
+
+function studentFilter() {
+  return `<select class="inp" id="fNo" aria-label="학생 거르기">${'<option value="">전체 학생</option>' + S.students.map(s => `<option value="${s.no}" ${String(s.no) === String(S.filterNo) ? 'selected' : ''}>${esc(studentLabel(s))}</option>`).join('')}</select>`;
 }
 
 function renderRecords(body) {
-  const list = liveRecords()
-    .filter(r => inMonth(r.start, r.end))
-    .filter(r => !S.filterNo || r.no === +S.filterNo)
-    .filter(r => !S.todoOnly || (needsReport(r.cause) && !r.reportId) || !r.neis || (r.docs?.length && !r.docsIn))
-    .sort((a, b) => a.start.localeCompare(b.start) || a.no - b.no);
-
+  const list = S.entries.filter(inView).filter(e => !S.todoOnly || needsWork(e)).sort(byDate);
   const noRoster = S.loaded.students && !S.students.length;
-  const groups = monthGroups();
+  const notice = S.entries.some(e => e.legacy) && !lsGet(LS.notice);
   body.innerHTML = `
-    ${noRoster ? `<div class="card"><b>명렬표가 비어 있습니다.</b> <span class="hint">명렬표 탭에서 CSV를 먼저 올려 주세요. 등록된 학생만 기록할 수 있습니다.</span>
-      <div class="actions" style="justify-content:flex-start;margin-top:10px;"><button class="btn sm accent" data-go="students">명렬표 올리기</button></div></div>` : ''}
+    ${notice ? `<div class="notice v2">
+      <span><b>출결 기록과 신고서를 하나로 합쳤습니다.</b> 이제 출결 기록 하나가 곧 신고서 한 장입니다. 기록을 누르면 신고서 칸까지 한 화면에서 고치고, 출력은 「신고서 출력」 탭에서 합니다.
+      예전에 만든 신고서는 적힌 내용 그대로 기록으로 옮겼고, 출력했던 것은 <b>신고서 ✓</b>로 보입니다.</span>
+      <button class="btn sm" id="v2ok">확인</button></div>` : ''}
+    ${noRoster ? `<div class="notice"><span><b>명렬표가 비어 있습니다.</b> 명렬표를 먼저 올려 주세요. 등록된 학생만 기록할 수 있습니다.</span>
+      <button class="btn sm" data-go="students">명렬표 올리기</button></div>` : ''}
     <div class="toolbar">
-      <button class="btn accent" id="btnNewRec" ${noRoster ? 'disabled' : ''}><svg width="13" height="13" style="vertical-align:-2px;margin-right:2px;"><use href="#ic-plus"/></svg>기록 추가</button>
+      <button class="btn accent" id="btnNew" ${noRoster ? 'disabled' : ''}>${ICON('plus', 13)} 기록 추가</button>
       ${monthNav()}
       <span class="grow"></span>
-      <select class="inp" id="fNo">${`<option value="">전체 학생</option>` + S.students.map(s => `<option value="${s.no}" ${String(s.no) === String(S.filterNo) ? 'selected' : ''}>${esc(studentLabel(s))}</option>`).join('')}</select>
-      <label class="check" style="margin:0;" title="신고서·서류·나이스 중 처리 안 된 것이 있는 기록만"><input type="checkbox" id="fTodo" ${S.todoOnly ? 'checked' : ''}>미처리만</label>
-      <button class="k-ibtn k-ibtn--end" id="btnExport" data-tip="이 목록 엑셀(CSV)로 받기" aria-label="이 목록 엑셀(CSV)로 받기" ${list.length ? '' : 'disabled'}><svg width="18" height="18"><use href="#ic-download"/></svg></button>
+      ${studentFilter()}
+      <label class="check" style="margin:0;" title="신고서 출력 전 · 서류 미제출 · 나이스 미입력 중 하나라도 남은 기록만"><input type="checkbox" id="fTodo" ${S.todoOnly ? 'checked' : ''}>처리할 것만</label>
+      <button class="k-ibtn k-ibtn--end" id="btnExport" data-tip="이 목록 엑셀(CSV)로 받기" aria-label="이 목록 엑셀(CSV)로 받기" ${list.length ? '' : 'disabled'}>${ICON('download', 18)}</button>
     </div>
-    ${groups.length ? `<div class="notice">
-      <span><b>신고서 ${groups.length}장</b>을 아직 만들지 않았습니다 <span class="hint">(${S.month === 'all' ? '전체 기간' : '이 달'})</span></span>
-      <button class="btn sm accent" id="btnBulk"><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><use href="#ic-doc"/></svg>한 번에 만들기</button>
-    </div>` : ''}
-    ${S.recSel.size ? `<div class="notice">
-      <span><b>${S.recSel.size}건</b> 선택했습니다 <span class="hint">(같은 학생의 기록만 한 장으로 묶입니다)</span></span>
-      <span><button class="btn sm ghost" id="btnSelClear">선택 해제</button>
-      <button class="btn sm accent" id="btnSelMake"><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><use href="#ic-doc"/></svg>선택한 기록으로 신고서 만들기</button></span>
-    </div>` : ''}
     <div class="list">
-      ${!S.loaded.records ? '<div class="empty">불러오는 중…</div>' : list.length ? list.map(recordRow).join('') : '<div class="empty">기록이 없습니다.</div>'}
+      ${!S.loaded.entries ? '<div class="empty">불러오는 중…</div>' : list.length ? list.map(entryRow).join('') : `<div class="empty">${S.todoOnly ? '처리할 기록이 없습니다.' : '기록이 없습니다.'}</div>`}
     </div>`;
 
   body.querySelectorAll('[data-go]').forEach(b => b.onclick = () => { S.tab = b.dataset.go; render(); });
+  $('v2ok')?.addEventListener('click', () => { lsSet(LS.notice, '1'); render(); });
   bindMonthNav(body);
   $('fNo').onchange = e => { S.filterNo = e.target.value; render(); };
   $('fTodo').onchange = e => { S.todoOnly = e.target.checked; render(); };
-  $('btnNewRec').onclick = () => openRecord(null);
-  $('btnExport').onclick = () => exportRecords(list);
-  $('btnBulk')?.addEventListener('click', () => makeGroups(groups));
-  $('btnSelClear')?.addEventListener('click', () => { S.recSel.clear(); render(); });
-  $('btnSelMake')?.addEventListener('click', makeFromSelection);
-  body.querySelectorAll('.row[data-id]').forEach(row => {
-    const id = row.dataset.id;
-    row.onclick = e => {
-      if (e.target.closest('button, input')) return;
-      const r = S.records.find(x => x.id === id);
-      WIDE.matches ? focusRecord(r) : openRecord(r);
-    };
-    row.querySelector('[data-sel]')?.addEventListener('change', e => {
-      if (e.target.checked) S.recSel.add(id); else S.recSel.delete(id);
+  $('btnNew').onclick = () => openEntry(null);
+  $('btnExport').onclick = () => exportEntries(list);
+  bindRows(body);
+}
+
+function entryRow(e) {
+  const sheet = !hasSheet(e) ? ''
+    : e.printedOn
+      ? `<span class="chip ok" title="${esc(shortLabel(e.printedOn))} 출력함">${ICON('check')}신고서</span>`
+      : '<span class="chip todo" title="신고서를 아직 출력하지 않았습니다 — 「신고서 출력」 탭에서 출력">출력 전</span>';
+  const docs = e.attach
+    ? `<button class="chip ${e.docsIn ? 'ok' : 'todo'}" data-flag="docsIn" title="눌러서 서류 제출 여부 바꾸기">${e.docsIn ? `${ICON('check')}서류` : '서류 미제출'}</button>` : '';
+  const neis = `<button class="chip ${e.neis ? 'ok' : ''}" data-flag="neis" title="눌러서 나이스 입력 여부 바꾸기">${e.neis ? `${ICON('check')}나이스` : '나이스 미입력'}</button>`;
+  return `
+    <div class="row rec${S.focus === e.id ? ' on' : ''}" data-id="${esc(e.id)}">
+      <span class="date">${entryDateLabel(e)}</span>
+      <div class="main">
+        <div class="who">${e.no}번 ${esc(e.name)} <span class="chip c-${esc(e.cause)}">${esc(e.cause)}</span> <span class="hint">${esc(summary(e))}</span></div>
+        <div class="sub">${esc(e.reason || '사유 없음')}${e.attach ? ' · ' + esc(e.attach) : ''}${e.memo ? ' · ' + esc(e.memo) : ''}</div>
+      </div>
+      <div class="flags">${sheet}${docs}${neis}</div>
+    </div>`;
+}
+
+/** 줄을 누르면 고치기, 칩을 누르면 그 표시만 바꾸기 */
+function bindRows(root) {
+  root.querySelectorAll('.row[data-id]').forEach(row => {
+    const get = () => S.entries.find(x => x.id === row.dataset.id);
+    row.onclick = ev => { if (!ev.target.closest('button, input, label')) openEntry(get()); };
+    row.querySelectorAll('[data-flag]').forEach(b => b.onclick = () => {
+      const e = get(), k = b.dataset.flag;
+      store.setEntryFlag(S.cls.id, e.id, { [k]: !e[k] }).catch(fail);
+    });
+    row.querySelector('input[type=checkbox][data-sel]')?.addEventListener('change', ev => {
+      ev.target.checked ? S.printSel.add(row.dataset.id) : S.printSel.delete(row.dataset.id);
       render();
-    });
-    row.ondblclick = () => { if (WIDE.matches) openRecord(S.records.find(r => r.id === id)); };
-    row.querySelector('[data-neis]')?.addEventListener('click', () => {
-      const r = S.records.find(x => x.id === id);
-      store.setRecordFlag(S.cls.id, id, { neis: !r.neis }).catch(fail);
-    });
-    row.querySelector('[data-docs]')?.addEventListener('click', () => {
-      const r = S.records.find(x => x.id === id);
-      store.setRecordFlag(S.cls.id, id, { docsIn: !r.docsIn }).catch(fail);
-    });
-    row.querySelector('[data-report]')?.addEventListener('click', () => {
-      const r = S.records.find(x => x.id === id);
-      const rep = S.reports.find(p => p.id === r.reportId);
-      if (WIDE.matches) focusRecord(r);
-      else if (rep) openEditor(rep);
-      else editForRecord(r);
     });
   });
 }
 
-/** 지금 보이는 기록 목록을 CSV로 받는다(엑셀에서 바로 열리게 BOM을 붙인다). */
-function exportRecords(list) {
+/** 지금 보이는 기록을 CSV로(나이스 입력하기 좋게 종류마다 한 줄, 엑셀에서 바로 열리게 BOM). */
+function exportEntries(list) {
   const cell = v => { const t = String(v ?? ''); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
-  const head = ['번호', '이름', '구분', '종류', '시작일', '종료일', '일수', '교시', '사유', '첨부 서류', '서류 제출', '나이스 입력', '신고서', '보호자 확인', '확인 날짜', '대화자'];
-  const rows = list.map(r => [
-    r.no, r.name, r.cause, r.kind, r.start, r.kind === '결석' ? (r.end || r.start) : '', r.kind === '결석' ? (r.days ?? '') : '',
-    r.kind === '결석' ? '' : periodLabel(r), r.reason, (r.docs || []).join(', '), r.docs?.length ? (r.docsIn ? 'O' : 'X') : '',
-    r.neis ? 'O' : 'X', needsReport(r.cause) ? (r.reportId ? 'O' : 'X') : '', r.method === '기타' ? (r.methodEtc || '기타') : r.method,
-    r.confirmDate, r.talker,
-  ]);
-  const csv = '\ufeff' + [head, ...rows].map(x => x.map(cell).join(',')).join('\r\n');
+  const head = ['번호', '이름', '구분', '종류', '시작일', '종료일', '일수', '교시', '사유', '첨부 서류', '서류 제출', '나이스 입력', '신고서 출력', '보호자 확인', '확인 날짜', '대화자', '메모'];
+  const rows = list.flatMap(e => KIND_KEYS.filter(([, k]) => e.items?.[k]).map(([kind, k]) => {
+    const v = e.items[k], ab = k === 'absent';
+    return [e.no, e.name, e.cause, kind, ab ? v.start : v.date, ab ? v.end : '', ab ? v.days : '', ab ? '' : v.period,
+      e.reason, e.attach, e.attach ? (e.docsIn ? 'O' : 'X') : '', e.neis ? 'O' : 'X', hasSheet(e) ? (e.printedOn || 'X') : '',
+      e.method === '기타' ? (e.methodEtc || '기타') : e.method, e.confirmDate, e.talker, e.memo];
+  }));
+  const csv = '﻿' + [head, ...rows].map(x => x.map(cell).join(',')).join('\r\n');
   const span = S.month === 'all' ? '전체' : S.month;
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
   a.download = `출결기록_${S.cls.grade}-${S.cls.cls}_${span}${S.filterNo ? `_${S.filterNo}번` : ''}.csv`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  toast(`${list.length}건을 받았습니다.`);
+  toast(`기록 ${list.length}건(${rows.length}줄)을 받았습니다.`);
 }
 
-function recordRow(r) {
-  const detail = r.kind === '결석' ? `${r.days ?? '?'}일` : periodLabel(r);
-  const reportChip = !needsReport(r.cause) ? ''
-    : r.reportId && S.reports.some(p => p.id === r.reportId)
-      ? `<button class="chip ok" data-report title="신고서 열기"><svg width="12" height="12"><use href="#ic-check"/></svg>신고서</button>`
-      : '<button class="chip todo" data-report title="이 기록(이어진 기록 포함)으로 신고서 작성"><svg width="12" height="12"><use href="#ic-doc"/></svg>신고서 작성</button>';
-  const selBox = needsReport(r.cause) && !r.reportId
-    ? `<input type="checkbox" data-sel title="신고서 한 장으로 묶을 기록 선택" ${S.recSel.has(r.id) ? 'checked' : ''}>` : '';
-  const docsChip = r.docs?.length
-    ? `<button class="chip ${r.docsIn ? 'ok' : 'todo'}" data-docs title="눌러서 제출 여부 바꾸기">${r.docsIn ? '<svg width="12" height="12"><use href="#ic-check"/></svg>서류' : '서류 미제출'}</button>` : '';
-  return `
-    <div class="row rec${WIDE.matches && S.focus === r.id ? ' on' : ''}" data-id="${esc(r.id)}" ${WIDE.matches ? 'title="누르면 오른쪽에서 신고서, 두 번 누르면 기록 수정"' : ''}>
-      <span class="date">${rangeLabel(r)}</span>
-      <div class="main">
-        <div class="who">${r.no}번 ${esc(r.name)} <span class="chip c-${esc(r.cause)}">${esc(typeLabel(r))}</span> <span class="hint">${esc(detail)}</span></div>
-        <div class="sub">${esc(r.reason || '사유 없음')}${r.docs?.length ? ' · ' + esc(r.docs.join(', ')) : ''}${r.memo ? ' · ' + esc(r.memo) : ''}</div>
-      </div>
-      <div class="flags">${selBox}${docsChip}${reportChip}
-        <button class="chip ${r.neis ? 'ok' : ''}" data-neis title="눌러서 나이스 입력 여부 바꾸기">${r.neis ? '<svg width="12" height="12"><use href="#ic-check"/></svg>나이스' : '나이스 미입력'}</button>
-      </div>
-    </div>`;
-}
-
-// ── 출결 기록 편집 ───────────────────────────────────
-
-/** 종류마다 교시 입력 모양이 다르다: 지각 [ ]교시 등교 / 조퇴 [ ]교시부터 조퇴 / 결과 [ ]교시부터 [ ]교시까지 */
-function periodInputs(r) {
-  const { from, to } = periodParts(r.period);
-  const box = (id, v) => `<input class="inp period-inp" id="${id}" maxlength="4" inputmode="numeric" value="${esc(v)}">`;
-  if (r.kind === '지각') return `<label>교시</label><div class="period-line">${box('rPFrom', from)}<span>교시에 등교</span></div>`;
-  if (r.kind === '조퇴') return `<label>교시</label><div class="period-line">${box('rPFrom', from)}<span>교시부터 조퇴</span></div>`;
-  return `<label>교시</label><div class="period-line">${box('rPFrom', from)}<span>교시부터</span>${box('rPTo', from === to ? '' : to)}<span>교시까지</span></div>`;
-}
-
-function openRecord(existing) {
-  const r = existing ? { ...existing, docs: [...(existing.docs || [])] } : emptyRecord();
-  if (!existing && S.filterNo) {
-    const s = byNo(+S.filterNo);
-    if (s) { r.no = s.no; r.name = s.name; }
-  }
-  let daysManual = !!existing && existing.kind === '결석' && existing.days !== countSchoolDays(existing.start, existing.end, offDays());
-
-  const html = () => `
-    <h2>${existing ? '출결 기록 수정' : '출결 기록 추가'}</h2>
-    <div class="field"><label>학생</label><select class="inp" id="rNo">${studentOptions(r.no, r.name)}</select></div>
-    <div class="field"><label>유형</label><select class="inp" id="rType">${TYPE_ORDER.map(c => `
-      <optgroup label="${c}">${KINDS.map(k => `<option value="${c}|${k}" ${r.cause === c && r.kind === k ? 'selected' : ''}>${c} ${k}</option>`).join('')}</optgroup>`).join('')}
-    </select></div>
-    ${r.kind === '결석' ? `
-      <div class="grid3">
-        <div class="field"><label>시작일</label><input class="inp" type="date" id="rStart" value="${esc(r.start)}"></div>
-        <div class="field"><label>종료일</label><input class="inp" type="date" id="rEnd" min="${esc(r.start)}" value="${esc(r.end || r.start)}"></div>
-        <div class="field"><label>일수</label><input class="inp" type="number" min="0" max="400" id="rDays" value="${esc(r.days ?? '')}"></div>
-      </div>
-      <p class="hint" id="rDaysNote" style="margin-top:-6px;"></p>` : `
-      <div class="grid2">
-        <div class="field"><label>날짜</label><input class="inp" type="date" id="rStart" value="${esc(r.start)}"></div>
-        <div class="field">${periodInputs(r)}</div>
-      </div>
-      <p class="hint" id="rDaysNote" style="margin-top:-6px;"></p>`}
-    <div class="field"><label>사유</label><input class="inp" id="rReason" maxlength="200" placeholder="예: 감기, 치과진료" value="${esc(r.reason)}"></div>
-    ${needsReport(r.cause) ? `
-    <section class="sub-box"><div class="zone-title">신고서용 <span class="hint">— 결석신고서 아래 확인서·첨부에 들어갑니다</span></div>
-    <div class="field"><span class="lab">보호자 확인</span>
-      <div class="seg" id="rMethod">${CONFIRM_METHODS.map(k => `<button data-v="${k}" class="${r.method === k ? 'on' : ''}">${k}</button>`).join('')}</div>
-      ${r.method ? `
-      ${r.method === '기타' ? `<input class="inp" style="margin-top:8px;" id="rMethodEtc" maxlength="60" placeholder="확인 방법" value="${esc(r.methodEtc)}">` : ''}
-      <div class="grid3" style="margin-top:8px;">
-        <div><input class="inp" type="date" id="rConfDate" value="${esc(r.confirmDate)}" title="확인 날짜"></div>
-        <div class="inline"><input class="inp" id="rConfHour" maxlength="10" inputmode="numeric" value="${esc(r.confirmHour)}" title="확인 시각"><span>시</span></div>
-        <div><input class="inp" id="rTalker" maxlength="30" placeholder="대화자" value="${esc(r.talker)}"></div>
-      </div>` : ''}
-    </div>
-    <div class="field" style="margin-bottom:0;"><span class="lab">첨부 서류</span>
-      <textarea class="inp" id="rDocs" rows="2" maxlength="400" placeholder="예: 진료확인서 / 담임확인서(상기명 학생은 …)">${esc((r.docs || []).join(', '))}</textarea></div>
-    </section>` : ''}
-    ${existing?.reportId ? '<p class="hint">이 기록으로 만든 신고서가 있습니다. 저장하면 신고서의 구분·기간·사유도 같이 바뀝니다.</p>' : ''}
-    <div class="actions">
-      ${existing ? '<button class="btn danger left" id="rDel">삭제</button>' : ''}
-      <button class="btn" id="rCancel">취소</button>
-      ${needsReport(r.cause) && !existing?.reportId ? '<button class="btn" id="rSaveRep"><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><use href="#ic-doc"/></svg>저장 후 신고서 작성</button>' : ''}
-      <button class="btn accent" id="rSave">저장</button>
-    </div>`;
-
-  const read = root => {
-    const v = id => root.querySelector('#' + id);
-    const no = +v('rNo').value || null;
-    r.no = no;
-    r.name = byNo(no)?.name || (no === existing?.no ? existing.name : '');
-    r.start = v('rStart').value;
-    if (r.kind === '결석') { r.end = v('rEnd').value || r.start; r.days = v('rDays').value; }
-    else r.period = r.kind === '결과' ? joinPeriod(v('rPFrom').value, v('rPTo').value) : v('rPFrom').value.trim();
-    r.reason = v('rReason').value.trim();
-    // 신고서용 칸은 질병·출석인정일 때만 화면에 있다 — 없을 때는 값을 그대로 둔다.
-    if (v('rDocs')) {
-      const docs = v('rDocs').value.trim();
-      r.docs = docs ? [docs] : [];
-    }
-    if (r.method && v('rConfDate')) {
-      r.methodEtc = v('rMethodEtc')?.value.trim() || '';
-      r.confirmDate = v('rConfDate').value;
-      r.confirmHour = v('rConfHour').value.trim();
-      r.talker = v('rTalker').value.trim();
-    }
-  };
-
-  const draw = () => openModal(html(), bind);
-
-  function updateDays(root) {
-    const note = root.querySelector('#rDaysNote');
-    const start = root.querySelector('#rStart').value;
-    if (r.kind !== '결석') {
-      const why = isDateStr(start) && offReason(start, offDays());
-      note.textContent = why ? `※ ${shortLabel(start)}은(는) ${why}입니다.` : '';
-      return;
-    }
-    const end = root.querySelector('#rEnd').value || start;
-    if (!isDateStr(start) || !isDateStr(end) || end < start) { note.textContent = '종료일이 시작일보다 빠릅니다.'; return; }
-    const auto = countSchoolDays(start, end, offDays());
-    if (!daysManual) root.querySelector('#rDays').value = auto;
-    const skipped = [];
-    for (let d = start; d <= end && skipped.length < 40; d = addDays(d, 1)) {
-      const why = offReason(d, offDays());
-      if (why && why !== '주말') skipped.push(`${shortLabel(d)} ${why}`);
-    }
-    note.textContent = `주말·공휴일 빼고 ${auto}일` + (skipped.length ? ` (제외: ${skipped.join(', ')})` : '') + (daysManual ? ' — 직접 입력한 값을 씁니다.' : '');
-  }
-
-  function bind(root) {
-    const q = s => root.querySelector(s);
-    q('#rType').onchange = e => {
-      read(root);
-      const [cause, kind] = e.target.value.split('|');
-      const kindChanged = kind !== r.kind;
-      r.cause = cause; r.kind = kind;
-      if (kindChanged) {
-        daysManual = false;
-        Object.assign(r, normalizeRecord(r));
-        if (r.kind === '결석') r.days = countSchoolDays(r.start, r.end, offDays());
-      }
-      draw();
-    };
-    // 시작일을 바꾸면 종료일·보호자 확인 날짜를 같이 옮긴다 — 지난 기록을 쓸 때 종료일 달력이
-    // 오늘 달에서 열리지 않도록. 종료일을 따로 고쳐 둔 경우(시작일과 달랐던 경우)는 그대로 둔다.
-    let prevStart = q('#rStart').value;
-    q('#rStart').oninput = () => {
-      const start = q('#rStart').value;
-      const e = q('#rEnd');
-      if (e) {
-        if (!e.value || e.value < start || e.value === prevStart) e.value = start;
-        e.min = start;
-      }
-      const c = q('#rConfDate');
-      if (c && (!c.value || c.value === prevStart)) c.value = start;
-      prevStart = start;
-      updateDays(root);
-    };
-    q('#rEnd')?.addEventListener('input', () => updateDays(root));
-    q('#rDays')?.addEventListener('input', () => { daysManual = true; updateDays(root); });
-    // 확인 방법을 누르면 날짜는 시작일로, 시각은 오늘 기록이면 "지금"으로 채운다. 다시 누르면 해제.
-    q('#rMethod')?.querySelectorAll('button').forEach(b => b.onclick = () => {
-      read(root);
-      if (r.method === b.dataset.v) {
-        Object.assign(r, { method: '', methodEtc: '', confirmDate: '', confirmHour: '', talker: '' });
-      } else {
-        if (!r.method) {
-          r.confirmDate = r.start || today();
-          r.confirmHour = r.confirmDate === today() ? nowHour() : '';
-        }
-        r.method = b.dataset.v;
-      }
-      draw();
-    });
-    q('#rCancel').onclick = closeModal;
-    q('#rDel')?.addEventListener('click', async () => {
-      const linked = existing.reportId && S.reports.some(p => p.id === existing.reportId);
-      if (!confirm(`${existing.name} ${rangeLabel(existing).replace('<br>', '')} ${typeLabel(existing)} 기록을 삭제할까요?`
-        + (linked ? '\n\n연결된 신고서에서는 이 날짜만 빠집니다(신고서는 남습니다).' : ''))) return;
-      try {
-        await store.deleteRecord(S.cls.id, existing.id);
-        const { note } = await relinkRecord(existing, { deleted: true });
-        closeModal();
-        toast('삭제했습니다.' + (note ? ` ${note}` : ''));
-      } catch (e) { fail(e); }
-    });
-    const save = async thenReport => {
-      read(root);
-      if (!r.no) return toast('학생을 선택하세요.');
-      if (!r.name) return toast('명렬표에 없는 학생입니다.');
-      if (!isDateStr(r.start)) return toast('날짜를 입력하세요.');
-      if (r.kind === '결석' && (!isDateStr(r.end) || r.end < r.start)) return toast('종료일을 확인하세요.');
-      const rec = normalizeRecord(r);
-      if (rec.kind === '결석' && (rec.days === '' || rec.days == null)) rec.days = countSchoolDays(rec.start, rec.end, offDays());
-      try {
-        const id = await store.saveRecord(S.cls.id, rec);
-        const { note, reportId } = await relinkRecord({ ...rec, id });
-        closeModal();
-        const moved = showMonthOf(rec.start, rec.end, rec.no);
-        toast(['저장했습니다.', note, moved].filter(Boolean).join(' '));
-        if (thenReport) {
-          const rep = reportId && S.reports.find(p => p.id === reportId);
-          if (rep) openEditor({ ...rep, recordIds: [...new Set([...(rep.recordIds || []), id])] }, [], { focus: id });
-          else editForRecord({ ...rec, id, reportId: null });
-        }
-      } catch (e) { fail(e); }
-    };
-    q('#rSave').onclick = () => save(false);
-    q('#rSaveRep')?.addEventListener('click', () => save(true));
-    updateDays(root);
-  }
-
-  draw();
-}
+// ── 신고서 출력 탭 ───────────────────────────────────
 
 /**
- * 기록을 저장·삭제한 뒤 신고서 연결을 다시 맞춘다 — 신고서는 늘 기록을 따라간다.
- * - 연결된 신고서가 있고 같은 학생·질병/출석인정이면: 그 신고서의 구분·기간·사유를 기록에 맞춘다.
- * - 학생이 바뀌었거나 미인정·기타가 됐거나 지워졌으면: 그 신고서에서 뺀다(남은 기록으로 다시 맞춤).
- * - 신고서가 없는 질병·출석인정 기록이 이미 있는 신고서와 이어지면(다음 수업일 이내): 그 신고서에 붙인다.
- * 기록이 하나도 안 남은 신고서는 지우지 않고 "기록 없는 신고서"로 둔다(이미 출력했을 수 있어서).
- * @returns {{ note: string, reportId: string|null }}
+ * 질병·출석인정 기록이 곧 신고서다. 여기서는 골라서 출력만 한다.
+ * "출력 전만"을 켜면 달과 상관없이 아직 안 뽑은 것을 모두 보여 준다(탭 배지 숫자와 같다).
  */
-async function relinkRecord(rec, { deleted = false } = {}) {
-  const recs = S.records.filter(x => x.id !== rec.id).concat(deleted ? [] : [rec]);
-  const byId = new Map(recs.map(x => [x.id, x]));
-  const linked = p => (p.recordIds || []).filter(id => id !== rec.id && byId.has(id)).map(id => byId.get(id));
-  const notes = [];
-  let reportId = null;
-  try {
-    const old = rec.reportId && S.reports.find(p => p.id === rec.reportId);
-    if (old) {
-      const others = linked(old);
-      const stay = !deleted && needsReport(rec.cause) && rec.no === old.no;
-      await saveReportWith(old, stay ? [...others, rec] : others, byId);
-      if (stay) { reportId = old.id; notes.push('연결된 신고서도 맞췄습니다.'); }
-      else notes.push(others.length ? '연결된 신고서에서 이 기록을 뺐습니다.' : '연결된 신고서에 남은 기록이 없어 신고서만 남겼습니다.');
-    }
-    if (!deleted && !reportId && needsReport(rec.cause)) {
-      const target = S.reports.find(p => p.id !== old?.id && p.no === rec.no && joinsReport(rec, linked(p), offDays()));
-      if (target) {
-        await saveReportWith(target, [...linked(target), rec], byId);
-        reportId = target.id;
-        notes.push('이어지는 신고서에 합쳤습니다.');
-      }
-    }
-  } catch (e) {
-    console.warn(e);
-    notes.push('신고서를 맞추지 못했습니다. 신고서를 열어 확인하세요.');
-  }
-  return { note: notes.join(' '), reportId };
-}
-
-/** 신고서를 이 기록들로 다시 맞춰 저장한다. 작성일·확인서 날짜는 자동 값 그대로였을 때만 따라 옮긴다. */
-async function saveReportWith(rep, recs, byId) {
-  let next = { ...rep, recordIds: recs.map(x => x.id) };
-  const patch = recs.length && reportPatchFromRecords(recs, { student: byNo(rep.no), offDays: offDays() });
-  if (patch) {
-    next = { ...next, ...patch };
-    const before = autoDates(rep), after = autoDates(next);
-    if (rep.written === before.written) next.written = after.written;
-    if (rep.confirmedOn === nextSchoolDay(rep.written, offDays())) next.confirmedOn = nextSchoolDay(next.written, offDays());
-  }
-  // 지워진 기록은 연결 해제 대상에서 뺀다(없는 문서를 고치면 묶음 전체가 거절된다)
-  await store.saveReport(S.cls.id, next, (rep.recordIds || []).filter(id => byId.has(id)));
-}
-
-// ── 신고서 탭 ───────────────────────────────────────
-
-function reportDates(p) {
-  const it = p.items || {};
-  return [it.late?.date, it.early?.date, it.result?.date, it.absent?.start, it.absent?.end].filter(Boolean).sort();
-}
-
-/** 신고서 목록의 날짜 칸: 출결 날짜(기간이면 시작~끝) */
-function reportDateLabel(p) {
-  const d = reportDates(p);
-  if (!d.length) return shortLabel(p.written);
-  return d[0] === d.at(-1) ? shortLabel(d[0]) : `${shortLabel(d[0])}~<br>${shortLabel(d.at(-1))}`;
-}
-
-function reportSummary(p) {
-  const it = p.items || {};
-  const parts_ = [];
-  if (it.late) parts_.push(`지각 ${shortLabel(it.late.date)}`);
-  if (it.early) parts_.push(`조퇴 ${shortLabel(it.early.date)}`);
-  if (it.result) parts_.push(`결과 ${shortLabel(it.result.date)}`);
-  if (it.absent) parts_.push(`결석 ${shortLabel(it.absent.start)}${it.absent.end !== it.absent.start ? '~' + shortLabel(it.absent.end) : ''} (${it.absent.days}일)`);
-  return parts_.join(', ') || '기간 없음';
-}
-
-/** 지금 보는 달·학생의 신고서 (출결 날짜 최근 순) */
-function reportsInView() {
-  return S.reports
-    .filter(p => { const d = reportDates(p); return d.length ? inMonth(d[0], d.at(-1)) : inMonth(p.written, p.written); })
-    .filter(p => !S.filterNo || p.no === +S.filterNo)
-    .sort((a, b) => (reportDates(a)[0] || a.written).localeCompare(reportDates(b)[0] || b.written) || a.no - b.no);
-}
-
-function renderRecordsTab(body) {
-  renderRecords(body);
-  if (!WIDE.matches) return;
-  if (E?.inline) return; // 오른쪽에서 신고서를 고치는 중 — 건드리지 않는다
-  const r = S.focus && S.records.find(x => x.id === S.focus);
-  if (r && !needsReport(r.cause)) drawRecordInfo($('sidePane'), r);
-  else renderReportPane($('sidePane'));
-}
-
-/**
- * PC: 왼쪽에서 기록을 고르면 오른쪽에서 그 신고서를 바로 고친다.
- * 신고서가 있으면 그것을, 없으면 이어진 기록까지 채운 새 신고서를 연다.
- */
-function focusRecord(r) {
-  S.focus = r.id;
-  const rep = r.reportId && S.reports.find(p => p.id === r.reportId);
-  if (rep) openEditor(rep, [], { focus: r.id });
-  else if (needsReport(r.cause)) editForRecord(r);
-  else E = null;
-  render();
-}
-
-/** 미인정·기타 기록: 신고서가 없으니 기록 내용만 */
-function drawRecordInfo(el, r) {
-  el.innerHTML = `
-    <div class="pane-head"><h2>${r.no}번 ${esc(r.name)} <span class="chip c-${esc(r.cause)}">${esc(typeLabel(r))}</span></h2>
-      <span class="grow"></span>
-      <button class="icon-btn" id="infoClose" title="닫기"><svg width="16" height="16"><use href="#ic-close"/></svg></button></div>
-    <p>${rangeLabel(r).replace('<br>', '')} ${esc(r.kind === '결석' ? `${r.days ?? '?'}일` : periodLabel(r))}</p>
-    <p class="hint">사유: ${esc(r.reason || '없음')}</p>
-    <p class="hint">${esc(r.cause)} 기록은 결석신고서를 쓰지 않습니다.</p>
-    <button class="btn sm" id="infoEdit">출결 기록 수정</button>`;
-  $('infoClose').onclick = () => { S.focus = null; render(); };
-  $('infoEdit').onclick = () => openRecord(r);
-}
-
-/**
- * PC 오른쪽 칸(기록을 고르기 전): 이 달 신고서 목록. 누르면 그 자리에서 고친다.
- * 달·학생 필터는 왼쪽 기록과 같은 것을 쓴다.
- */
-function renderReportPane(el) {
-  const list = reportsInView();
-  el.innerHTML = `
-    <div class="pane-head">
-      <h2>신고서 <span class="hint">${list.length}장</span></h2>
-      <span class="grow"></span>
-      ${S.printSel.size
-        ? `<button class="btn sm ghost" id="pSelClear">선택 해제</button>
-           <button class="btn sm accent" id="pSelPrint"><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><use href="#ic-print"/></svg>선택 ${S.printSel.size}장 출력</button>`
-        : `<button class="btn sm" id="pAllPrint" ${list.length ? '' : 'disabled'}><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><use href="#ic-print"/></svg>모두 출력</button>`}
-    </div>
-    <p class="hint" style="margin:-4px 0 10px;">왼쪽에서 출결 기록을 누르면 여기서 그 신고서를 바로 고칩니다.</p>
-    ${list.length ? `<label class="selall"><input type="checkbox" id="selAll" ${list.every(p => S.printSel.has(p.id)) ? 'checked' : ''}> 전체 선택 <span class="hint">(체크를 풀면 그 신고서만 빠집니다)</span></label>` : ''}
-    <div class="list compact">
-      ${!S.loaded.reports ? '<div class="empty">불러오는 중…</div>' : list.length ? list.map(p => `
-        <div class="row" data-id="${esc(p.id)}">
-          <span><input type="checkbox" ${S.printSel.has(p.id) ? 'checked' : ''} title="출력할 신고서 선택"></span>
-          <span class="date">${reportDateLabel(p)}</span>
-          <div class="main">
-            <div class="who">${p.no}번 ${esc(p.name)} <span class="chip c-${esc(p.cause)}">${esc(p.cause)}</span></div>
-            <div class="sub">${esc(reportSummary(p))} · <span class="hint">작성 ${shortLabel(p.written)}</span></div>
-          </div>
-        </div>`).join('') : '<div class="empty">이 달 신고서가 없습니다.</div>'}
-    </div>
-    <p class="hint" style="margin-top:12px;">출결 기록 없이 신고서만 만들려면 <button class="linkish" id="btnNewRep">빈 신고서</button></p>`;
-
-  el.querySelectorAll('.row[data-id]').forEach(row => {
-    const p = S.reports.find(x => x.id === row.dataset.id);
-    row.onclick = e => {
-      if (e.target.closest('input,button')) return;
-      S.focus = (p.recordIds || [])[0] || null;
-      openEditor(p, [], { focus: S.focus });
-      render();
-    };
-    row.querySelector('input[type=checkbox]').onchange = e => { e.target.checked ? S.printSel.add(p.id) : S.printSel.delete(p.id); render(); };
-  });
-  bindSelAll(el, list);
-  $('pAllPrint')?.addEventListener('click', () => printReports(list));
-  $('pSelPrint')?.addEventListener('click', () => printReports(list.filter(p => S.printSel.has(p.id))));
-  $('pSelClear')?.addEventListener('click', () => { S.printSel.clear(); render(); });
-  $('btnNewRep').onclick = pickStudentForReport;
-}
-
-/** 전체 선택: 이 목록의 신고서를 모두 고르거나 모두 푼다. 이어서 한 장만 풀면 그 장만 빠진다. */
-function bindSelAll(root, list) {
-  const box = root.querySelector('#selAll');
-  if (!box) return;
-  box.onchange = () => { for (const p of list) box.checked ? S.printSel.add(p.id) : S.printSel.delete(p.id); render(); };
-}
-
-function renderReports(body) {
-  const list = reportsInView();
-  const todo = todoCount();
-
+function renderPrint(body) {
+  const base = S.entries.filter(hasSheet).filter(e => !S.filterNo || e.no === +S.filterNo);
+  const list = (S.printTodo ? base.filter(e => !e.printedOn) : base.filter(e => inMonth(e.start, e.end))).sort(byDate);
+  const sel = list.filter(e => S.printSel.has(e.id));
   body.innerHTML = `
     <div class="toolbar">
-      ${monthNav()}
+      <button class="btn accent" id="btnPrint" ${list.length ? '' : 'disabled'}>${ICON('print', 14)} ${sel.length ? `고른 ${sel.length}장 출력` : list.length ? `${list.length}장 모두 출력` : '출력'}</button>
+      ${S.printTodo ? '' : monthNav()}
       <span class="grow"></span>
-      <select class="inp" id="fNo">${`<option value="">전체 학생</option>` + S.students.map(s => `<option value="${s.no}" ${String(s.no) === String(S.filterNo) ? 'selected' : ''}>${esc(studentLabel(s))}</option>`).join('')}</select>
-      <button class="btn sm" id="btnAllPrint" ${list.length ? '' : 'disabled'}><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><use href="#ic-print"/></svg>이 목록 모두 출력</button>
+      ${studentFilter()}
+      <label class="check" style="margin:0;"><input type="checkbox" id="fPTodo" ${S.printTodo ? 'checked' : ''}>출력 전만</label>
     </div>
-    ${todo ? `<div class="notice">
-      <span><b>신고서 ${todo}장</b>을 아직 만들지 않았습니다 <span class="hint">(전체 기간, 이어진 기록은 한 장으로)</span></span>
-      <button class="btn sm accent" id="todoBulk"><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><use href="#ic-doc"/></svg>모두 만들기</button>
-    </div>` : ''}
-    ${list.length ? `<label class="selall"><input type="checkbox" id="selAll" ${list.every(p => S.printSel.has(p.id)) ? 'checked' : ''}> 전체 선택 <span class="hint">(체크를 풀면 그 신고서만 빠집니다)</span></label>` : ''}
+    <p class="hint" style="margin:0 0 10px;">질병·출석인정 기록이 신고서가 됩니다. 출력하면 <b>신고서 ✓</b>로 바뀝니다. 고칠 것은 줄을 눌러 고칩니다.</p>
+    ${list.length ? `<label class="selall"><input type="checkbox" id="selAll" ${sel.length === list.length ? 'checked' : ''}> 전체 선택 <span class="hint">(아무것도 안 고르면 목록 전체를 출력합니다)</span></label>` : ''}
     <div class="list">
-      ${!S.loaded.reports ? '<div class="empty">불러오는 중…</div>' : list.length ? list.map(p => `
-        <div class="row" data-id="${esc(p.id)}">
-          <span><input type="checkbox" ${S.printSel.has(p.id) ? 'checked' : ''} title="출력할 신고서 선택"></span>
-          <span class="date">${reportDateLabel(p)}</span>
+      ${!S.loaded.entries ? '<div class="empty">불러오는 중…</div>' : list.length ? list.map(e => `
+        <div class="row rec pick${S.focus === e.id ? ' on' : ''}" data-id="${esc(e.id)}">
+          <span class="date"><input type="checkbox" data-sel ${S.printSel.has(e.id) ? 'checked' : ''} aria-label="출력할 신고서 고르기"> ${entryDateLabel(e)}</span>
           <div class="main">
-            <div class="who">${p.no}번 ${esc(p.name)} <span class="chip c-${esc(p.cause)}">${esc(p.cause)}</span></div>
-            <div class="sub">${esc(reportSummary(p))} · ${esc(p.reason || '사유 없음')} · <span class="hint">작성 ${shortLabel(p.written)}</span></div>
+            <div class="who">${e.no}번 ${esc(e.name)} <span class="chip c-${esc(e.cause)}">${esc(e.cause)}</span> <span class="hint">${esc(summary(e))}</span></div>
+            <div class="sub">${esc(e.reason || '사유 없음')} · <span class="hint">작성 ${e.written ? shortLabel(e.written) : '자동'}</span></div>
           </div>
-          <div class="flags"><button class="chip" data-print title="이 신고서 출력"><svg width="12" height="12"><use href="#ic-print"/></svg>출력</button></div>
-        </div>`).join('') : '<div class="empty">신고서가 없습니다.</div>'}
-    </div>
-    <p class="hint" style="margin-top:14px;">출결 기록 없이 신고서만 만들려면 <button class="linkish" id="btnNewRep">빈 신고서</button></p>
-    ${S.printSel.size ? `<div class="selbar"><span>${S.printSel.size}장 선택</span>
-      <span><button class="btn sm ghost" id="selClear">선택 해제</button>
-      <button class="btn sm accent" id="selPrint">한 번에 출력</button></span></div>` : ''}`;
-
-  bindSelAll(body, list);
+          <div class="flags">${e.printedOn ? `<span class="chip ok">${ICON('check')}${esc(shortLabel(e.printedOn))} 출력</span>` : '<span class="chip todo">출력 전</span>'}</div>
+        </div>`).join('') : `<div class="empty">${S.printTodo ? '출력할 신고서가 없습니다. 모두 출력했습니다.' : '이 달 신고서가 없습니다.'}</div>`}
+    </div>`;
   bindMonthNav(body);
-  $('todoBulk')?.addEventListener('click', () => makeGroups(groupForReports(liveRecords(), offDays())));
   $('fNo').onchange = e => { S.filterNo = e.target.value; render(); };
-  $('btnAllPrint').onclick = () => printReports(list);
-  $('btnNewRep').onclick = pickStudentForReport;
-  body.querySelectorAll('.row[data-id]').forEach(row => {
-    const p = S.reports.find(x => x.id === row.dataset.id);
-    row.onclick = e => { if (!e.target.closest('input,button')) openEditor(p); };
-    row.querySelector('input[type=checkbox]').onchange = e => { e.target.checked ? S.printSel.add(p.id) : S.printSel.delete(p.id); render(); };
-    row.querySelector('[data-print]').onclick = () => printReports([p]);
-  });
-  $('selClear')?.addEventListener('click', () => { S.printSel.clear(); render(); });
-  $('selPrint')?.addEventListener('click', () => printReports(list.filter(p => S.printSel.has(p.id))));
+  $('fPTodo').onchange = e => { S.printTodo = e.target.checked; S.printSel.clear(); render(); };
+  $('selAll')?.addEventListener('change', ev => { for (const e of list) ev.target.checked ? S.printSel.add(e.id) : S.printSel.delete(e.id); render(); });
+  $('btnPrint').onclick = () => printAndMark(sel.length ? sel : list);
+  bindRows(body);
 }
 
-function pickStudentForReport() {
-  if (!S.students.length) return toast('명렬표를 먼저 올려 주세요.');
-  openModal(`
-    <h2>빈 신고서</h2>
-    <div class="field"><label>학생</label><select class="inp" id="pNo">${studentOptions(null)}</select></div>
-    <p class="hint">출결 기록 없이 신고서만 만듭니다. 기록과 연결하려면 출결 기록 탭에서 만드세요.</p>
-    <div class="actions"><button class="btn" id="pCancel">취소</button><button class="btn accent" id="pGo">만들기</button></div>`,
-  root => {
-    root.querySelector('#pCancel').onclick = closeModal;
-    root.querySelector('#pGo').onclick = () => {
-      const s = byNo(+root.querySelector('#pNo').value);
-      if (!s) return toast('학생을 선택하세요.');
-      closeModal();
-      const r = emptyReport();
-      Object.assign(r, { no: s.no, name: s.name, selfName: s.name, guardianName: s.guardian || '', teacherName: myTeacherName() });
-      openEditor(r);
+/** 출력하고, 출력한 기록에 오늘 날짜를 적는다(잘못 눌렀으면 기록에서 "출력 전으로") */
+async function printAndMark(list) {
+  if (!list.length) return;
+  printSheets(list);
+  S.printSel.clear();
+  const ids = list.filter(e => e.id && e.printedOn !== today()).map(e => e.id);
+  if (ids.length) {
+    try { await store.markPrinted(S.cls.id, ids, today()); } catch (e) { fail(e); }
+  }
+}
+
+// ── PC 오른쪽 칸 · 폭 조절 ─────────────────────────────
+
+function renderSide() {
+  if (!WIDE.matches || E?.inline) return;
+  $('sidePane').innerHTML = `
+    <div class="pane-empty">
+      <p><b>왼쪽에서 출결 기록을 누르면</b> 여기서 기록과 신고서를 함께 고칩니다.</p>
+      <ul class="hint">
+        <li>새 기록: 왼쪽 위 <b>+ 기록 추가</b></li>
+        <li>질병·출석인정 기록은 오른쪽에 신고서가 그대로 보입니다. 출력은 <b>신고서 출력</b> 탭에서 한 번에.</li>
+        <li>나이스·서류 표시는 목록의 칩을 눌러 바로 바꿉니다.</li>
+        <li>왼쪽 목록과 이 칸 사이, 입력칸과 신고서 사이 경계선을 끌면 폭이 바뀝니다(두 번 누르면 처음대로).</li>
+      </ul>
+    </div>`;
+}
+
+const root_ = document.documentElement;
+const clampPane = w => Math.round(Math.max(560, Math.min(window.innerWidth - 360, w)));
+const clampForm = (w, total) => Math.round(Math.max(280, Math.min(640, total - 320, w)));
+
+/** 경계선 끌기: move(x) 가 새 폭을 돌려주면 손을 뗄 때 save(폭). 두 번 누르면 reset. 키보드 ←→ 도 된다. */
+function makeGrip(el, { move, save, reset }) {
+  el.tabIndex = 0;
+  el.addEventListener('pointerdown', ev => {
+    ev.preventDefault();
+    el.setPointerCapture(ev.pointerId);
+    el.classList.add('on');
+    document.body.classList.add('dragging');
+    let last = null;
+    const mv = e2 => { last = move(e2.clientX); };
+    const up = () => {
+      el.classList.remove('on');
+      document.body.classList.remove('dragging');
+      el.removeEventListener('pointermove', mv);
+      el.removeEventListener('pointerup', up);
+      el.removeEventListener('pointercancel', up);
+      if (last != null) save(last);
     };
+    el.addEventListener('pointermove', mv);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+  });
+  el.addEventListener('dblclick', reset);
+  el.addEventListener('keydown', ev => {
+    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+    ev.preventDefault();
+    const r = el.getBoundingClientRect();
+    save(move(r.left + r.width / 2 + (ev.key === 'ArrowLeft' ? -24 : 24)));
   });
 }
 
-/** 지금 보고 있는 달(또는 전체)에 걸친 "아직 신고서 없는" 묶음 */
-function monthGroups() {
-  return groupForReports(liveRecords(), offDays())
-    .filter(g => g.some(r => inMonth(r.start, r.end)))
-    .filter(g => !S.filterNo || g[0].no === +S.filterNo);
+{
+  const pw = +lsGet(LS.pane);
+  if (pw) root_.style.setProperty('--pane-w', `${clampPane(pw)}px`);
+  const fw = +lsGet(LS.form);
+  if (fw) root_.style.setProperty('--form-w', `${fw}px`);
+  makeGrip($('paneGrip'), {
+    move: x => { const w = clampPane(window.innerWidth - x); root_.style.setProperty('--pane-w', `${w}px`); return w; },
+    save: w => lsSet(LS.pane, w),
+    reset: () => { root_.style.removeProperty('--pane-w'); lsDel(LS.pane); },
+  });
+  window.addEventListener('resize', () => {
+    const w = +lsGet(LS.pane);
+    if (w) root_.style.setProperty('--pane-w', `${clampPane(w)}px`);
+  });
 }
+
+// ── 기록 편집기 ─────────────────────────────────────
 
 /**
- * 기록 하나에서 신고서 작성으로: 그 기록과 이어진 기록들까지 한 장으로 채운 작성 화면을 연다.
- * 바로 출력하지 않는다 — 작성일 같은 칸을 확인·수정한 뒤 저장·출력한다.
- */
-function editForRecord(rec) {
-  const all = [...liveRecords().filter(x => x.id !== rec.id), rec];
-  const g = groupForReports(all, offDays()).find(x => x.some(r => r.id === rec.id));
-  if (!g) return;
-  const { report, warnings } = reportFromRecords(g, { student: byNo(g[0].no), teacherName: myTeacherName(), offDays: offDays() });
-  if (WIDE.matches && S.tab === 'records') S.focus = rec.id;
-  openEditor(report, warnings, { focus: rec.id });
-  render(); // 왼쪽에서 고른 기록 표시
-}
-
-/** 체크한 기록들을 신고서 한 장으로 묶어 편집기를 연다(저장은 편집기에서). */
-function makeFromSelection() {
-  const recs = liveRecords().filter(r => S.recSel.has(r.id) && needsReport(r.cause) && !r.reportId);
-  if (!recs.length) { S.recSel.clear(); return render(); }
-  if (new Set(recs.map(r => r.no)).size > 1) return toast('같은 학생의 기록만 한 장으로 묶을 수 있습니다.');
-  const { report, warnings } = reportFromRecords(recs, { student: byNo(recs[0].no), teacherName: myTeacherName(), offDays: offDays() });
-  S.recSel.clear();
-  openEditor(report, warnings, { focus: recs[0].id });
-  render();
-}
-
-let making = false;
-/**
- * 밀린 묶음마다 신고서를 만들어 저장한다(기록에 "신고서 ✓"가 붙는다). 출력은 하지 않고
- * 신고서 탭으로 옮겨 방금 만든 것들을 골라 둔다 — 확인·수정한 뒤 "한 번에 출력".
- */
-async function makeGroups(groups) {
-  if (!groups.length || making) return;
-  const people = new Set(groups.map(g => g[0].no)).size;
-  if (!confirm(`신고서 ${groups.length}장(학생 ${people}명)을 만들까요? 만든 뒤 신고서 탭에서 확인하고 출력합니다.`)) return;
-  making = true;
-  try {
-    S.printSel.clear();
-    for (const g of groups) {
-      const { report } = reportFromRecords(g, { student: byNo(g[0].no), teacherName: myTeacherName(), offDays: offDays() });
-      S.printSel.add(await store.saveReport(S.cls.id, report, []));
-    }
-    toast(`신고서 ${groups.length}장을 만들었습니다. 작성일 등을 확인한 뒤 출력하세요.`);
-    S.tab = WIDE.matches ? 'records' : 'reports';
-    render();
-  } catch (e) { fail(e); }
-  finally { making = false; }
-}
-
-// ── 신고서 편집기 ───────────────────────────────────
-
-/**
- * E = { r, prevIds, absManual, warnings, root, inline, focus }
- * root: 편집기를 그리는 곳. PC 기록 화면에서는 오른쪽 칸 안(inline), 그 밖에는 전체 화면(#editor).
+ * E = { e, root, inline, dirty, ver, writtenManual, confirmManual, absManual, zone }
+ * root: PC 목록 화면에서는 오른쪽 칸 안(inline), 그 밖에는 전체 화면(#editor).
  */
 let E = null;
 
-function closeEditor() {
-  if (E?.inline) {
-    E = null;
-    S.focus = null;
-    render();
-    return;
-  }
-  $('editor').classList.add('hidden');
-  $('editor').innerHTML = '';
-  document.body.style.overflow = '';
+/** 고치던 내용이 있으면 버려도 되는지 묻는다 */
+function leaveEditor() {
+  return !E?.dirty || confirm('저장하지 않은 내용이 있습니다. 버리고 넘어갈까요?');
+}
+
+function closeEditor(force = false) {
+  if (!E) return;
+  if (!force && !leaveEditor()) return;
+  const inline = E.inline;
   E = null;
+  S.focus = null;
+  if (!inline) {
+    $('editor').classList.add('hidden');
+    $('editor').innerHTML = '';
+    document.body.style.overflow = '';
+  }
+  render();
 }
 
-/** 작성일 = 마지막 출결일의 다음 수업일, 확인서 날짜 = 그다음 수업일. 출결일이 없으면 오늘(주말·공휴일이면 다음 수업일) */
-function autoDates(r) {
-  const last = reportDates(r).at(-1);
-  const written = last ? nextSchoolDay(last, offDays()) : (offReason(today(), offDays()) ? nextSchoolDay(today(), offDays()) : today());
-  return { written, confirmedOn: nextSchoolDay(written, offDays()) };
-}
+const verOf = e => e?.updatedAt?.toMillis?.() ?? -1;
 
-/** 출결일을 고쳤을 때, 직접 손대지 않은 작성일·확인서 날짜를 다시 계산해 입력칸에 반영한다 */
-function syncAutoDates() {
-  const r = E.r, auto = autoDates(r);
-  if (!E.writtenManual) r.written = auto.written;
-  if (!E.confirmManual) r.confirmedOn = E.writtenManual ? nextSchoolDay(r.written, offDays()) : auto.confirmedOn;
-  const w = E.root.querySelector('[data-f="written"]'), c = E.root.querySelector('[data-f="confirmedOn"]');
-  if (w) w.value = r.written;
-  if (c) c.value = r.confirmedOn;
-}
+/** 기록을 연다(null 이면 새 기록). PC 목록 화면에서는 오른쪽 칸, 그 밖에는 전체 화면. */
+function openEntry(src, { keepDirtyCheck = true } = {}) {
+  if (keepDirtyCheck && E && E.e.id !== src?.id && !leaveEditor()) return;
+  let e;
+  if (src) {
+    const { createdAt: _c, updatedAt: _u, ...rest } = src;
+    e = structuredClone(rest);
+  } else {
+    e = emptyEntry(today(), offDays());
+    const s = S.filterNo && byNo(+S.filterNo);
+    if (s) Object.assign(e, { no: s.no, name: s.name, selfName: s.name, guardianName: s.guardian || '' });
+    e.teacherName = myTeacherName();
+  }
+  e.items = { late: null, early: null, result: null, absent: null, ...(e.items || {}) };
+  const auto = autoPaper(e, offDays());
+  // 예전 기록에서 옮겨 온 것은 작성일 등이 비어 있다 — 자동 값으로 채운다
+  const writtenManual = !!e.written && e.written !== auto.written;
+  if (!e.written) e.written = auto.written;
+  const confirmManual = !!e.confirmedOn && e.confirmedOn !== nextSchoolDay(e.written, offDays());
+  if (!e.confirmedOn) e.confirmedOn = writtenManual ? nextSchoolDay(e.written, offDays()) : auto.confirmedOn;
+  if (!e.selfName) e.selfName = e.name;
+  if (!e.teacherName) e.teacherName = myTeacherName();
+  const a = e.items.absent;
 
-function openEditor(rep, warnings = [], { focus = null } = {}) {
-  // createdAt(Firestore Timestamp)은 structuredClone하면 일반 객체가 돼 규칙에 걸린다 — 따로 옮긴다.
-  const { createdAt, updatedAt: _updatedAt, ...rest } = rep;
-  const r = structuredClone({ ...emptyReport(), ...rest, items: { ...emptyReport().items, ...(rest.items || {}) } });
-  if (createdAt) r.createdAt = createdAt;
-  // 지워진 기록 연결은 버린다 — 남아 있으면 구분·기간 칸이 잠긴 채 열려 고칠 수 없다
-  if (S.loaded.records) r.recordIds = (r.recordIds || []).filter(id => S.records.some(x => x.id === id));
-  const a = r.items.absent;
-  const auto = autoDates(r);
-  if (!rep.id && !(rep.recordIds || []).length) Object.assign(r, auto);  // 기록 없이 만드는 빈 신고서는 오늘(수업일) 기준
-  const inline = WIDE.matches && S.tab === 'records';
-  if (E && !E.inline) closeEditor();
+  const inline = WIDE.matches && (S.tab === 'records' || S.tab === 'print');
+  if (E && !E.inline && !inline) { /* 전체 화면끼리 바꿈 — 그대로 다시 그린다 */ }
+  else if (E && !E.inline) { $('editor').classList.add('hidden'); $('editor').innerHTML = ''; document.body.style.overflow = ''; }
   let root;
   if (inline) {
     $('sidePane').innerHTML = '<div class="editor inline" id="inlineEditor"></div>';
@@ -1159,89 +766,129 @@ function openEditor(rep, warnings = [], { focus = null } = {}) {
     root.classList.remove('hidden');
   }
   E = {
-    r, warnings, root, inline, focus,
-    prevIds: rep.id ? [...(rep.recordIds || [])] : [],
+    e, root, inline, dirty: false, ver: verOf(src), zone: E && e.id && E.e.id === e.id ? E.zone : null,
+    writtenManual, confirmManual,
     absManual: !!(a && a.days !== countSchoolDays(a.start, a.end, offDays())),
-    // 이미 저장된 신고서에서 자동 값과 다르면 직접 고친 것으로 보고 건드리지 않는다
-    writtenManual: !!rep.id && r.written !== auto.written,
-    confirmManual: !!rep.id && r.confirmedOn !== nextSchoolDay(r.written || auto.written, offDays()),
   };
+  S.focus = e.id || 'new';
   drawEditor();
+  render();
 }
 
+/** 다른 기기·목록 칩에서 바뀐 내용 반영: 고치는 중이 아니면 새로 열고, 고치는 중이면 표시만 맞춘다 */
+function syncEditorFromSnapshot() {
+  if (!E?.e.id) return;
+  const fresh = S.entries.find(x => x.id === E.e.id);
+  if (!fresh) { toast('이 기록이 삭제되었습니다.'); closeEditor(true); return; }
+  if (verOf(fresh) === E.ver) return;
+  if (!E.dirty) { openEntry(fresh, { keepDirtyCheck: false }); return; }
+  for (const k of ['neis', 'docsIn', 'printedOn']) E.e[k] = fresh[k];
+  E.ver = verOf(fresh);
+  for (const k of ['neis', 'docsIn']) { const cb = E.root.querySelector(`[data-flag="${k}"]`); if (cb) cb.checked = !!fresh[k]; }
+}
+
+function markDirty() {
+  if (E.dirty) return;
+  E.dirty = true;
+  E.root.querySelector('#eDirty')?.classList.remove('hidden');
+}
+
+/** 작성일·확인서 날짜를 직접 안 고쳤으면 출결 날짜를 따라 옮긴다 */
+function syncAutoDates() {
+  const e = E.e, auto = autoPaper(e, offDays());
+  if (!E.writtenManual) e.written = auto.written;
+  if (!E.confirmManual) e.confirmedOn = nextSchoolDay(e.written, offDays());
+  const w = E.root.querySelector('[data-f="written"]'), c = E.root.querySelector('[data-f="confirmedOn"]');
+  if (w) w.value = e.written;
+  if (c) c.value = e.confirmedOn;
+}
+
+const PERIOD_PH = { late: '등교 교시', early: '조퇴 교시', result: '예: 3~4' };
+
 function drawEditor() {
-  const { r } = E;
-  const it = r.items;
-  // 기록에서 만든 신고서는 구분·기간·사유를 기록에서만 고친다(저장하면 기록 값으로 다시 맞춰짐)
-  const lock = !!r.recordIds?.length;
-  const dis = lock ? 'disabled' : '';
-  const oneRow = (kind, label) => {
-    const key = ITEM_KEYS[kind], v = it[key];
+  const { e } = E;
+  const it = e.items;
+  const sheet = hasSheet(e);
+  const row = (kind, key) => {
+    const v = it[key];
     return `<div class="period-row">
-      <label class="check"><input type="checkbox" data-item="${key}" ${v ? 'checked' : ''} ${dis}>${label}</label>
-      <input class="inp" type="date" data-f="${key}.date" value="${esc(v?.date || '')}" ${v && !lock ? '' : 'disabled'}>
-      <input class="inp" data-f="${key}.period" placeholder="${key === 'result' ? '예: 3~4' : '교시'}" maxlength="10" value="${esc(v?.period || '')}" ${v && !lock ? '' : 'disabled'}>
+      <label class="check"><input type="checkbox" data-item="${key}" ${v ? 'checked' : ''}>${kind}</label>
+      <input class="inp" type="date" data-f="${key}.date" value="${esc(v?.date || '')}" ${v ? '' : 'disabled'} aria-label="${kind} 날짜">
+      <input class="inp" data-f="${key}.period" placeholder="${PERIOD_PH[key]}" maxlength="10" value="${esc(v?.period || '')}" ${v ? '' : 'disabled'} aria-label="${kind} 교시">
     </div>`;
   };
   const ab = it.absent;
-  const focusRec = E.focus && S.records.find(x => x.id === E.focus);
+  E.root.classList.toggle('no-sheet', !sheet);
   E.root.innerHTML = `
     <div class="form-col">
       <div class="editor-head">
-        <h2>${r.id ? '신고서 수정' : '새 신고서'}${!r.id ? ' <span class="hint">아직 저장 안 됨</span>' : ''}</h2>
-        ${focusRec ? '<button class="btn sm" id="eRec" title="이 신고서의 출결 기록을 고칩니다">출결 기록 수정</button>' : ''}
-        <button class="icon-btn" id="eClose" title="닫기"><svg width="16" height="16"><use href="#ic-close"/></svg></button>
+        <h2>${e.id ? `${e.no}번 ${esc(e.name)}` : '새 출결 기록'} <span class="hint${E.dirty ? '' : ' hidden'}" id="eDirty">· 저장 안 됨</span></h2>
+        <button class="k-ibtn" id="eClose" data-tip="닫기" aria-label="닫기">${ICON('close', 18)}</button>
       </div>
-      ${E.warnings.map(w => `<p class="hint warn">※ ${esc(w)}</p>`).join('')}
-      <section class="zone-sec" data-zone="student"><div class="zone-title">신고서 · 인적사항</div>
-        <div class="field"><label>학생</label><select class="inp" id="eNo">${studentOptions(r.no, r.name)}</select></div></section>
-      <section class="zone-sec" data-zone="cause"><div class="zone-title">구분 (위 문장 동그라미)</div>
-        <div class="seg" id="eCause">${['출석인정', '질병'].map(k => `<button data-v="${k}" class="${r.cause === k ? 'on' : ''}" ${dis}>${k}</button>`).join('')}</div></section>
-      <section class="zone-sec" data-zone="period"><div class="zone-title">1. 기간 <span class="hint">— ${lock ? '출결 기록에서 가져옴. 고치려면 출결 기록을 수정하세요' : '체크한 종류에 동그라미가 쳐집니다'}</span></div>
-        ${oneRow('지각', '지각')}${oneRow('조퇴', '조퇴')}${oneRow('결과', '결과')}
+      ${e.legacy ? '<p class="hint" style="margin:-6px 0 10px;">예전 기록·신고서에서 옮겨 온 기록입니다. 내용은 그대로입니다.</p>' : ''}
+      <section class="zone-sec" data-zone="student"><div class="zone-title">학생</div>
+        <select class="inp" id="eNo">${studentOptions(e.no, e.name)}</select></section>
+      <section class="zone-sec" data-zone="cause"><div class="zone-title">구분</div>
+        <div class="seg" id="eCause">${ENTRY_CAUSES.map(k => `<button data-v="${k}" class="${e.cause === k ? 'on' : ''}">${k}</button>`).join('')}</div>
+        <p class="hint" style="margin:6px 0 0;">${sheet ? '질병·출석인정은 신고서를 씁니다 — 미리보기가 출력될 신고서 그대로입니다.' : `${esc(e.cause)}은(는) 신고서를 쓰지 않습니다. 기록만 남습니다.`}</p></section>
+      <section class="zone-sec" data-zone="period"><div class="zone-title">1. 기간 <span class="hint">— 이어진 며칠을 한 기록(신고서 한 장)에</span></div>
+        ${row('지각', 'late')}${row('조퇴', 'early')}${row('결과', 'result')}
         <div class="period-row absent">
-          <label class="check"><input type="checkbox" data-item="absent" ${ab ? 'checked' : ''} ${dis}>결석</label>
-          <input class="inp" type="date" data-f="absent.start" value="${esc(ab?.start || '')}" ${ab && !lock ? '' : 'disabled'}>
-          <input class="inp" type="date" data-f="absent.end" min="${esc(ab?.start || '')}" value="${esc(ab?.end || '')}" ${ab && !lock ? '' : 'disabled'}>
-          <input class="inp" type="number" min="0" max="400" data-f="absent.days" title="일수" placeholder="결석 일수" value="${esc(ab?.days ?? '')}" ${ab && !lock ? '' : 'disabled'}>
+          <label class="check"><input type="checkbox" data-item="absent" ${ab ? 'checked' : ''}>결석</label>
+          <input class="inp" type="date" data-f="absent.start" value="${esc(ab?.start || '')}" ${ab ? '' : 'disabled'} aria-label="결석 시작일">
+          <input class="inp" type="date" data-f="absent.end" min="${esc(ab?.start || '')}" value="${esc(ab?.end || '')}" ${ab ? '' : 'disabled'} aria-label="결석 종료일">
+          <input class="inp" type="number" min="0" max="400" data-f="absent.days" title="결석 일수" placeholder="일수" value="${esc(ab?.days ?? '')}" ${ab ? '' : 'disabled'} aria-label="결석 일수">
         </div>
         <p class="hint" id="eAbsNote" style="margin:0;"></p></section>
-      <section class="zone-sec" data-zone="reason"><div class="zone-title">2. 사유${lock ? ' <span class="hint">— 출결 기록에서 가져옴</span>' : ''}</div>
-        <input class="inp" data-f="reason" maxlength="200" value="${esc(r.reason)}" ${lock ? 'readonly' : ''}></section>
+      <section class="zone-sec" data-zone="reason"><div class="zone-title">2. 사유</div>
+        <input class="inp" data-f="reason" maxlength="200" placeholder="예: 감기, 치과 진료" value="${esc(e.reason)}"></section>
+      ${sheet ? `
+      <div class="ed-part">신고서 아래쪽 <span class="hint">— 서명란·확인서</span></div>
       <section class="zone-sec" data-zone="sign"><div class="zone-title">작성일 · 서명란</div>
         <div class="grid3">
-          <div><label class="mini">작성일</label><input class="inp" type="date" data-f="written" value="${esc(r.written)}"></div>
-          <div><label class="mini">본인</label><input class="inp" data-f="selfName" maxlength="40" value="${esc(r.selfName)}"></div>
-          <div><label class="mini">보호자</label><input class="inp" data-f="guardianName" maxlength="40" placeholder="비우면 빈칸" value="${esc(r.guardianName)}"></div>
+          <div><label class="mini">작성일</label><input class="inp" type="date" data-f="written" value="${esc(e.written)}"></div>
+          <div><label class="mini">본인</label><input class="inp" data-f="selfName" maxlength="40" value="${esc(e.selfName)}"></div>
+          <div><label class="mini">보호자</label><input class="inp" data-f="guardianName" maxlength="40" placeholder="비우면 빈칸" value="${esc(e.guardianName)}"></div>
         </div><p class="hint warn" id="eWNote" style="margin:6px 0 0;"></p></section>
-
       <section class="zone-sec" data-zone="confirm"><div class="zone-title">확인서 · 1. 확인방법</div>
-        <div class="seg" id="eMethod">${CONFIRM_METHODS.map(k => `<button data-v="${k}" class="${r.method === k ? 'on' : ''}">${k}</button>`).join('')}</div>
-        ${r.method === '기타' ? `<input class="inp" style="margin-top:8px;" data-f="methodEtc" maxlength="60" placeholder="기타 확인방법" value="${esc(r.methodEtc)}">` : ''}
+        <div class="seg" id="eMethod">${CONFIRM_METHODS.map(k => `<button data-v="${k}" class="${e.method === k ? 'on' : ''}">${k}</button>`).join('')}</div>
+        ${e.method === '기타' ? `<input class="inp" style="margin-top:8px;" data-f="methodEtc" maxlength="60" placeholder="기타 확인방법" value="${esc(e.methodEtc)}">` : ''}
         <div class="grid3" style="margin-top:8px;">
-          <div><label class="mini">확인 날짜</label><input class="inp" type="date" data-f="confirmDate" value="${esc(r.confirmDate)}"></div>
-          <div><label class="mini">시</label><input class="inp" data-f="confirmHour" maxlength="10" inputmode="numeric" placeholder="예: 13" value="${esc(r.confirmHour)}"></div>
-          <div><label class="mini">대화자</label><input class="inp" data-f="talker" maxlength="30" placeholder="예: 어머님" value="${esc(r.talker)}"></div>
+          <div><label class="mini">확인 날짜</label><input class="inp" type="date" data-f="confirmDate" value="${esc(e.confirmDate)}"></div>
+          <div><label class="mini">시</label><input class="inp" data-f="confirmHour" maxlength="10" inputmode="numeric" placeholder="예: 13" value="${esc(e.confirmHour)}"></div>
+          <div><label class="mini">대화자</label><input class="inp" data-f="talker" maxlength="30" placeholder="예: 어머님" value="${esc(e.talker)}"></div>
         </div></section>
       <section class="zone-sec" data-zone="attach"><div class="zone-title">2. 첨부</div>
-        <textarea class="inp" data-f="attach" rows="3" maxlength="400" placeholder="예: 진료확인서 / 담임확인서(상기명 학생은 …)">${esc(r.attach)}</textarea>
+        <textarea class="inp" data-f="attach" rows="3" maxlength="400" placeholder="예: 진료확인서 / 담임확인서(상기명 학생은 …)">${esc(e.attach)}</textarea>
         <p class="hint" id="eAttachNote" style="margin:4px 0 0;"></p></section>
-      <section class="zone-sec" data-zone="teacher"><div class="zone-title">확인 날짜 · 담임</div>
+      <section class="zone-sec" data-zone="teacher"><div class="zone-title">확인서 날짜 · 담임</div>
         <div class="grid2">
-          <div><label class="mini">확인서 날짜</label><input class="inp" type="date" data-f="confirmedOn" value="${esc(r.confirmedOn)}"></div>
-          <div><label class="mini">담임 이름</label><input class="inp" data-f="teacherName" maxlength="20" value="${esc(r.teacherName)}"></div>
-        </div><p class="hint warn" id="eCNote" style="margin:6px 0 0;"></p></section>
+          <div><label class="mini">확인서 날짜</label><input class="inp" type="date" data-f="confirmedOn" value="${esc(e.confirmedOn)}"></div>
+          <div><label class="mini">담임 이름</label><input class="inp" data-f="teacherName" maxlength="20" value="${esc(e.teacherName)}"></div>
+        </div><p class="hint warn" id="eCNote" style="margin:6px 0 0;"></p></section>` : `
+      <section class="zone-sec"><div class="zone-title">첨부 서류</div>
+        <input class="inp" data-f="attach" maxlength="400" placeholder="받을 서류가 있으면" value="${esc(e.attach)}"></section>`}
+      <div class="ed-part">기록용 <span class="hint">— 인쇄되지 않습니다</span></div>
+      <section class="zone-sec"><div class="zone-title">메모</div>
+        <textarea class="inp" data-f="memo" rows="2" maxlength="500" placeholder="담임만 보는 메모">${esc(e.memo)}</textarea></section>
+      <section class="zone-sec ed-state"><div class="zone-title">처리</div>
+        <label class="check"><input type="checkbox" data-flag="neis" ${e.neis ? 'checked' : ''}>나이스 입력함</label>
+        <label class="check"><input type="checkbox" data-flag="docsIn" ${e.docsIn ? 'checked' : ''}>서류 받음</label>
+        ${sheet ? `<span class="hint">${e.printedOn ? `신고서 ${esc(shortLabel(e.printedOn))} 출력함 <button class="linkish" id="eUnprint">출력 전으로</button>` : '신고서 출력 전'}</span>` : ''}
+      </section>
       <div class="actions">
-        ${r.id ? '<button class="btn danger left" id="eDel">삭제</button>' : ''}
+        ${e.id ? '<button class="btn danger left" id="eDel">삭제</button>' : ''}
         <button class="btn" id="eCancel">닫기</button>
-        <button class="btn" id="ePrint"><svg width="14" height="14" style="vertical-align:-2px;margin-right:3px;"><use href="#ic-print"/></svg>저장 후 출력</button>
+        ${sheet ? `<button class="btn" id="ePrint">${ICON('print', 14)} 저장 후 출력</button>` : ''}
         <button class="btn accent" id="eSave">저장</button>
       </div>
     </div>
+    ${sheet ? `
+    <div class="form-grip" id="formGrip" role="separator" aria-orientation="vertical" aria-label="입력칸 폭 조절" data-tip="끌어서 폭 조절 · 두 번 누르면 처음대로"></div>
     <div class="prev-col">
       ${fontNote()}
       <div class="preview-box" id="ePrevBox"><div class="preview-scale" id="ePrev"></div></div>
-    </div>`;
+    </div>` : ''}`;
   bindEditor();
   updatePreview();
 }
@@ -1255,89 +902,113 @@ function setPath(obj, path, val) {
 
 function bindEditor() {
   const ed = E.root;
-  const r = E.r;
+  const e = E.e;
   const q = s => ed.querySelector(s);
 
-  q('#eClose').onclick = closeEditor;
-  q('#eRec')?.addEventListener('click', () => {
-    const rec = S.records.find(x => x.id === E.focus);
-    if (rec) openRecord(rec);
-  });
-  q('#eCancel').onclick = closeEditor;
-  q('#eNo').onchange = e => {
-    const s = byNo(+e.target.value);
+  q('#eClose').onclick = () => closeEditor();
+  q('#eCancel').onclick = () => closeEditor();
+  q('#eNo').onchange = ev => {
+    const s = byNo(+ev.target.value);
     if (!s) return;
-    // 다른 학생 기록에 연결된 채로 학생만 바뀌면 목록의 "신고서 ✓"가 엉뚱한 학생에게 붙는다.
-    if (r.recordIds?.length && s.no !== r.no) {
-      if (!confirm('이 신고서는 출결 기록과 연결되어 있습니다. 학생을 바꾸면 연결이 끊깁니다. 바꿀까요?')) { e.target.value = r.no; return; }
-      r.recordIds = [];
-    }
-    if (!r.selfName || r.selfName === r.name) r.selfName = s.name;
-    r.no = s.no; r.name = s.name;
-    r.guardianName = s.guardian || r.guardianName;
+    if (!e.selfName || e.selfName === e.name) e.selfName = s.name;
+    e.no = s.no; e.name = s.name;
+    e.guardianName = s.guardian || '';
+    markDirty();
     drawEditor();
   };
-  q('#eCause').querySelectorAll('button').forEach(b => b.onclick = () => { r.cause = b.dataset.v; drawEditor(); });
-  q('#eMethod').querySelectorAll('button').forEach(b => b.onclick = () => { r.method = r.method === b.dataset.v ? '' : b.dataset.v; drawEditor(); });
+  q('#eCause').querySelectorAll('button').forEach(b => b.onclick = () => { e.cause = b.dataset.v; markDirty(); drawEditor(); });
+  // 확인 방법을 처음 누르면 날짜는 첫 출결일로, 시각은 오늘 기록이면 "지금"으로. 같은 것을 다시 누르면 해제.
+  q('#eMethod')?.querySelectorAll('button').forEach(b => b.onclick = () => {
+    if (e.method === b.dataset.v) e.method = '';
+    else {
+      if (!e.method && !e.confirmDate) {
+        e.confirmDate = spanOf(e).start || today();
+        e.confirmHour = e.confirmDate === today() ? nowHour() : '';
+      }
+      e.method = b.dataset.v;
+    }
+    markDirty();
+    drawEditor();
+  });
 
   ed.querySelectorAll('[data-item]').forEach(cb => cb.onchange = () => {
     const key = cb.dataset.item;
-    const base = r.items.absent?.start || r.items.early?.date || r.items.late?.date || r.items.result?.date || r.confirmDate || today();
-    if (!cb.checked) r.items[key] = null;
-    else if (key === 'absent') { r.items.absent = { start: base, end: base, days: countSchoolDays(base, base, offDays()) }; E.absManual = false; }
-    else r.items[key] = { date: base, period: '' };
-    if (!E.writtenManual || !E.confirmManual) { const au = autoDates(r); if (!E.writtenManual) r.written = au.written; if (!E.confirmManual) r.confirmedOn = E.writtenManual ? nextSchoolDay(r.written, offDays()) : au.confirmedOn; }
+    const base = spanOf(e).end || today();
+    if (!cb.checked) e.items[key] = null;
+    else if (key === 'absent') { e.items.absent = { start: base, end: base, days: countSchoolDays(base, base, offDays()) }; E.absManual = false; }
+    else e.items[key] = { date: base, period: '' };
+    syncAutoDates();
+    markDirty();
     drawEditor();
   });
 
   ed.querySelectorAll('[data-f]').forEach(inp => inp.addEventListener('input', () => {
     const f = inp.dataset.f;
-    const oldStart = r.items.absent?.start;
-    // 기간 칸(late/early/result/absent.*)은 r.items 안에 있다
-    setPath(/^(late|early|result|absent)\./.test(f) ? r.items : r, f, inp.value);
-    if (f === 'absent.start' && r.items.absent) {
+    const oldStart = e.items.absent?.start;
+    setPath(/^(late|early|result|absent)\./.test(f) ? e.items : e, f, inp.value);
+    if (f === 'absent.start' && e.items.absent) {
       const end = q('[data-f="absent.end"]');
-      if (!r.items.absent.end || r.items.absent.end < inp.value || r.items.absent.end === oldStart) {
-        r.items.absent.end = inp.value;
+      if (!e.items.absent.end || e.items.absent.end < inp.value || e.items.absent.end === oldStart) {
+        e.items.absent.end = inp.value;
         end.value = inp.value;
       }
       end.min = inp.value;
     }
-    if (f === 'absent.days') E.absManual = true;
+    if (f === 'absent.days') { E.absManual = true; e.items.absent.days = inp.value === '' ? '' : Number(inp.value); }
     if (f === 'written') { E.writtenManual = true; syncAutoDates(); }
     else if (f === 'confirmedOn') E.confirmManual = true;
     else if (/^(absent\.(start|end)|(late|early|result)\.date)$/.test(f)) syncAutoDates();
     if ((f === 'absent.start' || f === 'absent.end') && !E.absManual) {
-      r.items.absent.days = countSchoolDays(r.items.absent.start, r.items.absent.end, offDays());
-      q('[data-f="absent.days"]').value = r.items.absent.days;
+      e.items.absent.days = countSchoolDays(e.items.absent.start, e.items.absent.end, offDays());
+      q('[data-f="absent.days"]').value = e.items.absent.days;
     }
+    markDirty();
     updatePreview();
   }));
+  ed.querySelectorAll('[data-flag]').forEach(cb => cb.onchange = () => { e[cb.dataset.flag] = cb.checked; markDirty(); });
+  q('#eUnprint')?.addEventListener('click', () => { e.printedOn = ''; markDirty(); drawEditor(); });
 
   // 지금 쓰는 구역: 왼쪽 묶음과 오른쪽 신고서의 같은 자리를 함께 표시한다.
-  ed.querySelectorAll('.zone-sec').forEach(sec => sec.addEventListener('focusin', () => {
+  ed.querySelectorAll('.zone-sec[data-zone]').forEach(sec => sec.addEventListener('focusin', () => {
     if (E.zone === sec.dataset.zone) return;
     E.zone = sec.dataset.zone;
     showZone(true);
   }));
   showZone();
 
+  const grip = q('#formGrip');
+  if (grip) makeGrip(grip, {
+    move: x => {
+      const w = clampForm(x - ed.getBoundingClientRect().left, ed.getBoundingClientRect().width);
+      root_.style.setProperty('--form-w', `${w}px`);
+      return w;
+    },
+    save: w => lsSet(LS.form, w),
+    reset: () => { root_.style.removeProperty('--form-w'); lsDel(LS.form); },
+  });
+
   q('#eSave').onclick = () => saveEditor(false);
-  q('#ePrint').onclick = () => saveEditor(true);
+  q('#ePrint')?.addEventListener('click', () => saveEditor(true));
   q('#eDel')?.addEventListener('click', async () => {
-    if (!confirm(`${r.name} 신고서를 삭제할까요? (출결 기록은 남습니다)`)) return;
+    if (!confirm(`${e.no}번 ${e.name} · ${summary(e)} 기록을 삭제할까요?${hasSheet(e) ? '\n신고서도 함께 없어집니다.' : ''}`)) return;
     try {
-      const failed = await store.deleteReport(S.cls.id, r, new Set(S.records.map(x => x.id)));
-      closeEditor();
-      toast(failed.length ? '신고서는 삭제했습니다. 연결 표시를 못 지운 기록이 있지만 화면에는 영향이 없습니다.' : '삭제했습니다.');
-    } catch (e) { fail(e); }
+      await store.deleteEntry(S.cls.id, e.id);
+      closeEditor(true);
+      toast('삭제했습니다.');
+    } catch (err) { fail(err); }
   });
 }
 
 function sheetData(r) {
-  // 한글 이름은 명렬표에서 가져온다(신고서에 따로 저장하지 않음) — 영어 이름 학생은 "영어이름(한글이름)"
+  // 한글 이름은 명렬표에서 가져온다(따로 저장하지 않음) — 영어 이름 학생은 "영어이름(한글이름)"
   const st = S.students.find(x => x.no === r.no);
-  return { ...r, grade: S.cls.grade, cls: S.cls.cls, koName: st?.koName || '' };
+  // 예전 기록에서 옮겨 온 것은 작성일·서명란이 비어 있을 수 있다 — 편집기를 안 열고 출력해도 자동 값으로
+  const written = r.written || autoPaper(r, offDays()).written;
+  return {
+    ...r, written, confirmedOn: r.confirmedOn || nextSchoolDay(written, offDays()),
+    selfName: r.selfName || r.name, teacherName: r.teacherName || myTeacherName(),
+    grade: S.cls.grade, cls: S.cls.cls, koName: st?.koName || '',
+  };
 }
 
 /** 한컴돋움이 있으면 원본과 같은 점(․)을 쓴다 */
@@ -1347,42 +1018,45 @@ function sheetOpts(r) {
   return { ...sheetOptsCache, stamp: stampFor(r?.teacherName) };
 }
 
-let resizeBound = false;
-function updatePreview() {
-  if (!E) return;
+/** 미리보기 크기만 다시 맞춘다(폭을 끌 때·창 크기가 바뀔 때) */
+function rescalePreview() {
   const box = $('ePrevBox'), prev = $('ePrev');
-  if (!box) return;
-  prev.innerHTML = renderSheet(sheetData(E.r), sheetOpts(E.r));
+  if (!box || !prev) return;
   const scale = Math.min(1, box.clientWidth / 794);
   prev.style.transform = `scale(${scale})`;
   prev.style.width = '794px';
   box.style.height = `${1123 * scale}px`;
+}
+const previewRO = new ResizeObserver(() => rescalePreview());
 
-  showZone();
-
-  const ab = E.r.items.absent;
-  const note = $('eAbsNote');
+function updatePreview() {
+  if (!E) return;
+  const ab = E.e.items.absent;
+  const note = E.root.querySelector('#eAbsNote');
   if (note) {
     note.textContent = ab
       ? (ab.end < ab.start ? '결석 종료일이 시작일보다 빠릅니다.'
         : `결석 일수: 주말·공휴일 빼면 ${countSchoolDays(ab.start, ab.end, offDays())}일${E.absManual ? ' (직접 입력한 값을 씁니다)' : ''}`)
       : '';
   }
-  for (const [id, label, d] of [['eWNote', '작성일', E.r.written], ['eCNote', '확인서 날짜', E.r.confirmedOn]]) {
+  const box = $('ePrevBox'), prev = $('ePrev');
+  if (!box) return;
+  prev.innerHTML = renderSheet(sheetData(E.e), sheetOpts(E.e));
+  previewRO.disconnect();
+  previewRO.observe(box);
+  rescalePreview();
+  showZone();
+  for (const [id, label, d] of [['eWNote', '작성일', E.e.written], ['eCNote', '확인서 날짜', E.e.confirmedOn]]) {
     const el = E.root.querySelector(`#${id}`);
     const why = el && isDateStr(d) && offReason(d, offDays());
     if (el) el.textContent = why ? `※ ${label} ${shortLabel(d)}은(는) ${why}입니다. 날짜를 확인하세요.` : '';
   }
-  const an = $('eAttachNote');
+  const an = E.root.querySelector('#eAttachNote');
   if (an) {
     const d = prev.querySelector('.sheet')?.dataset || {};
     const lines = Number(d.attachLines) || 0, size = Number(d.attachSize) || 12;
     an.textContent = lines > 3 ? `첨부가 ${lines}줄이라 종이 아래로 넘칠 수 있습니다. 줄여 주세요.`
       : size < 12 ? `첨부가 길어 3줄에 맞추려고 글자를 ${size}pt로 줄였습니다(원래 12pt).` : '';
-  }
-  if (!resizeBound) {
-    resizeBound = true;
-    window.addEventListener('resize', () => updatePreview());
   }
 }
 
@@ -1402,15 +1076,14 @@ const ZONES = {
 function showZone(scroll = false) {
   if (!E) return;
   const ed = E.root;
-  ed.querySelectorAll('.zone-sec').forEach(sec => sec.classList.toggle('on', sec.dataset.zone === E?.zone));
+  ed.querySelectorAll('.zone-sec').forEach(sec => sec.classList.toggle('on', !!sec.dataset.zone && sec.dataset.zone === E?.zone));
   const inner = ed.querySelector('#ePrev .sheet-in');
-  if (!inner || !E) return;
+  if (!inner) return;
   inner.querySelector('.zone-hl')?.remove();
   if (!E.zone) return;
   const PX = 96 / 72;
   let box = ZONES[E.zone] && ZONES[E.zone].map(v => v * PX);
   if (!box) {
-    // 첨부와 그 아래는 첨부가 늘어난 만큼(shift) 내려간다
     const shift = Number(inner.closest('.sheet')?.dataset.shift) || 0;
     if (E.zone === 'attach') box = [86, 697, 531, 716 + shift].map(v => v * PX);
     else if (E.zone === 'teacher') box = [220, 737 + shift, 510, 778 + shift].map(v => v * PX);
@@ -1424,45 +1097,42 @@ function showZone(scroll = false) {
   if (scroll) hl.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
-/** firestore.rules의 글자 수 한도 — 넘으면 서버가 "권한 없음"으로만 알려 주므로 미리 알린다 */
-const REPORT_LIMITS = [['reason', 200, '2. 사유'], ['attach', 400, '2. 첨부'], ['selfName', 40, '본인'], ['guardianName', 40, '보호자'],
-  ['talker', 30, '대화자'], ['methodEtc', 60, '기타 확인방법'], ['confirmHour', 10, '시'], ['teacherName', 20, '담임 이름']];
-
-function validateReport(r) {
-  if (!r.no) return '학생을 선택하세요.';
-  for (const [k, max, label] of REPORT_LIMITS) {
-    const n = String(r[k] ?? '').length;
-    if (n > max) return `${label}이(가) 너무 깁니다(${n}자, 최대 ${max}자).`;
-  }
-  const it = r.items;
-  if (!it.late && !it.early && !it.result && !it.absent) return '1. 기간에서 하나 이상 체크하세요.';
-  for (const k of ['late', 'early', 'result']) if (it[k] && !isDateStr(it[k].date)) return '기간의 날짜를 입력하세요.';
-  if (it.absent) {
-    if (!isDateStr(it.absent.start) || !isDateStr(it.absent.end)) return '결석 기간을 입력하세요.';
-    if (it.absent.end < it.absent.start) return '결석 종료일이 시작일보다 빠릅니다.';
-  }
-  return null;
-}
-
+/**
+ * 저장. 새 기록이 같은 학생·같은 구분의 기록과 날짜가 이어지면(다음 수업일 이내) 그 기록에 합칠지 묻는다
+ * — 3일 연속 결석을 하루씩 적어도 신고서는 한 장이 되게.
+ */
 async function saveEditor(thenPrint) {
-  const r = E.r;
-  const err = validateReport(r);
+  const e = E.e;
+  if (e.items.absent && (e.items.absent.days === '' || e.items.absent.days == null)) {
+    e.items.absent.days = countSchoolDays(e.items.absent.start, e.items.absent.end, offDays());
+  }
+  if (e.items.absent) e.items.absent.days = Number(e.items.absent.days);
+  Object.assign(e, spanOf(e));
+  const err = validateEntry(e);
   if (err) return toast(err);
-  const existing = new Set(S.records.map(x => x.id));
-  r.recordIds = (r.recordIds || []).filter(id => existing.has(id));
-  const prev = E.prevIds.filter(id => existing.has(id));
+  let target = e, joined = null;
+  if (!e.id) {
+    const cand = S.entries.filter(x => canJoin(x, e, offDays())).sort(byDate)[0];
+    if (cand && confirm(`${cand.no}번 ${cand.name}의 「${summary(cand)}」 기록과 날짜가 이어집니다.\n그 기록(신고서 한 장)에 이어서 넣을까요?\n\n[취소]를 누르면 따로 저장합니다.`)) {
+      target = joinEntries(cand, e, offDays());
+      const before = autoPaper(cand, offDays()), after = autoPaper(target, offDays());
+      if (!cand.written || cand.written === before.written) target.written = after.written;
+      if (!cand.confirmedOn || cand.confirmedOn === nextSchoolDay(cand.written || before.written, offDays())) target.confirmedOn = nextSchoolDay(target.written, offDays());
+      joined = cand;
+    }
+  }
+  if (thenPrint) target.printedOn = today();
   try {
-    const id = await store.saveReport(S.cls.id, r, prev);
-    r.id = id;
-    E.prevIds = [...r.recordIds];
-    const d = reportDates(r);
-    const moved = d.length ? showMonthOf(d[0], d.at(-1), r.no) : '';
-    toast(moved ? `저장했습니다. ${moved}` : '저장했습니다.');
-    if (thenPrint) printReports([r]);
-    // PC 오른쪽 칸은 저장 후에도 그대로 두어 이어서 보거나 출력한다
-    if (E.inline) drawEditor();
-    else closeEditor();
-  } catch (e) { fail(e); }
+    const id = await store.saveEntry(S.cls.id, target);
+    target = { ...target, id };
+    if (thenPrint) printSheets([target]);
+    E.dirty = false;
+    const moved = showMonthOf(target.start, target.end, target.no);
+    toast([joined ? '이어지는 기록에 합쳐 저장했습니다.' : '저장했습니다.', moved].filter(Boolean).join(' '));
+    // PC 오른쪽 칸은 저장한 기록을 그대로 열어 두어 이어서 보거나 출력한다
+    if (E.inline) openEntry(S.entries.find(x => x.id === id) || target, { keepDirtyCheck: false });
+    else closeEditor(true);
+  } catch (err2) { fail(err2); }
 }
 
 // ── 인쇄 ───────────────────────────────────────────
@@ -1492,7 +1162,7 @@ function fontNote() {
     원본과 같은 글꼴로 출력하려면 학교 PC(Windows, 한글 설치)에서 출력하세요.</div>`;
 }
 
-async function printReports(list) {
+async function printSheets(list) {
   if (!list.length) return;
   store.logAction('print', S.cls?.id || '', list.length);
   const area = $('printArea');

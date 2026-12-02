@@ -14,11 +14,11 @@
  *                                           + coEmails: 함께 맡은 담임(특별반 담임 등) 이메일 목록 — 같은 데이터를 본다
  *     coteachers/{이메일}                    함께 맡은 담임의 이름·도장
  *     guardians/{연도-학년-반-번호}           보호자명 (그 반 담임들만)
- *     records/{자동ID}                       출결 기록
- *     reports/{자동ID}                       결석신고서
+ *     entries/{ID}                          출결 기록 = 신고서 한 장 (2026-12부터)
+ *     records/{자동ID}, reports/{자동ID}       예전 모양(기록·신고서 따로) — entries 로 옮긴 뒤 백업으로 남김
  *   apps/attend/logs/{자동ID}               접속 기록
  */
-import { db, auth } from './firebase-config.js?v=2612020615';
+import { db, auth } from './firebase-config.js?v=2612020717';
 
 const A = 'apps/attend';
 import {
@@ -411,13 +411,67 @@ export async function deleteReport(cid, r, existingRecordIds) {
   return failed;  // 연결 표시를 못 지운 기록(화면은 신고서가 없는 것으로 처리한다)
 }
 
+// ── 출결 기록(신고서 한 장) ─────────────────────────────
+
+export const ENTRY_FIELDS = [
+  'no', 'name', 'cause', 'items', 'start', 'end', 'reason', 'memo', 'attach', 'docsIn', 'neis', 'printedOn',
+  'method', 'methodEtc', 'confirmDate', 'confirmHour', 'talker', 'written', 'confirmedOn',
+  'selfName', 'guardianName', 'teacherName',
+];
+const ENTRY_TEXT = ['reason', 'memo', 'attach', 'printedOn', 'method', 'methodEtc', 'confirmDate', 'confirmHour', 'talker',
+  'written', 'confirmedOn', 'selfName', 'guardianName', 'teacherName'];
+
+function entryData(e) {
+  const d = pick(e, ENTRY_FIELDS);
+  for (const k of ENTRY_TEXT) d[k] = String(e[k] ?? '');
+  d.no = Math.round(+e.no);
+  d.docsIn = !!e.docsIn;
+  d.neis = !!e.neis;
+  const slot = v => (v && v.date ? { date: v.date, period: String(v.period ?? '') } : null);
+  d.items = { late: slot(e.items?.late), early: slot(e.items?.early), result: slot(e.items?.result), absent: null };
+  const a = e.items?.absent;
+  if (a) d.items.absent = { start: a.start, end: a.end, days: Math.round(+a.days || 0) };
+  if (e.legacy) d.legacy = e.legacy;  // 옮겨 온 흔적 — 규칙이 바꾸지 못하게 막는다
+  d.updatedAt = serverTimestamp();
+  return d;
+}
+
+/** 저장하고 ID를 돌려준다. */
+export async function saveEntry(cid, e) {
+  // 있는 기록은 updateDoc — createdAt 을 보내지 않아야 규칙의 "처음 값 그대로"에 걸리지 않는다
+  // (방금 만든 기록은 서버 시각이 아직 안 와서 화면에 createdAt 이 비어 있을 수 있다)
+  const ref = e.id ? doc(sub(cid, 'entries'), e.id) : doc(sub(cid, 'entries'));
+  if (e.id) await updateDoc(ref, entryData(e));
+  else await setDoc(ref, { ...entryData(e), createdAt: serverTimestamp() });
+  logAction('record_save', cid);
+  return ref.id;
+}
+
+/** 목록에서 바로 바꾸는 표시: 나이스 입력 · 서류 받음 · 신고서 출력일 */
+export function setEntryFlag(cid, id, patch) {
+  const ok = {};
+  for (const k of ['neis', 'docsIn']) if (k in patch) ok[k] = !!patch[k];
+  if ('printedOn' in patch) ok.printedOn = String(patch.printedOn || '');
+  return updateDoc(doc(sub(cid, 'entries'), id), { ...ok, updatedAt: serverTimestamp() });
+}
+
+/** 출력한 기록들에 출력일을 적는다 */
+export async function markPrinted(cid, ids, date) {
+  await runBatches(ids.map(id => b => b.update(doc(sub(cid, 'entries'), id), { printedOn: date, updatedAt: serverTimestamp() })));
+}
+
+export async function deleteEntry(cid, id) {
+  await deleteDoc(doc(sub(cid, 'entries'), id));
+  logAction('record_delete', cid);
+}
+
 // ── 학년 말 정리 ──────────────────────────────────────
 
 /** 반의 출결 데이터(보호자·기록·신고서)와 반 등록까지 지운다. 되돌릴 수 없다.
  *  명렬표(이름·번호)는 세 앱 공용이라 지우지 않는다 — 학생 관리 사이트에서 관리한다. */
 export async function wipeClass(cid) {
   const ops = [];
-  for (const name of ['guardians', 'records', 'reports', 'coteachers']) {
+  for (const name of ['guardians', 'entries', 'records', 'reports', 'coteachers']) {
     const snap = await getDocs(sub(cid, name));
     snap.docs.forEach(d => ops.push(b => b.delete(d.ref)));
   }

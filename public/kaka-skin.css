@@ -213,7 +213,7 @@ html body .sub-box { background: var(--fill); border: 0; border-radius: 6px; }
 html body .sheet .zone-hl { background: rgba(47,106,79,0.10); outline: 2px solid rgba(47,106,79,0.6); }
 html body .preview-scale { box-shadow: 0 0 0 1px var(--hairline); }
 html body .font-note { background: var(--warn-light); color: var(--text); border-radius: 6px; font-size: 13px; }
-html body .period-row .check { font-weight: 500; }
+html body .period-row .check { font-weight: 500; white-space: nowrap; }
 html body label.mini { font-weight: 500; color: var(--text-2); }
 
 /* ── PC 오른쪽 칸: 판 대신 줄 하나로 나눈다 ── */
@@ -222,6 +222,51 @@ html body .pane-head h2 { font: 600 17px/26px var(--font); }
 html body.split-on .wrap { padding-left: 24px; }
 html body.split-on .list { max-width: none; }
 html body .pane-head .grow { display: none; }  /* 버튼은 제목 바로 옆에 */
+
+/* ── 폭 조절: 목록 | 편집 칸, 입력칸 | 신고서 — 경계선을 끌고, 두 번 누르면 처음대로 ── */
+:root { --form-w: 400px; }
+.pane-grip { position: fixed; top: var(--nav-h); bottom: 0; right: calc(var(--pane-w) - 5px); width: 10px; z-index: 61; cursor: col-resize; touch-action: none; }
+.form-grip { position: relative; cursor: col-resize; touch-action: none; align-self: stretch; }
+.form-grip::before { content: ''; position: absolute; top: 0; bottom: 0; left: 50%; width: 1px; background: var(--hairline); }
+.pane-grip::after, .form-grip::after { content: ''; position: absolute; top: 0; bottom: 0; left: 50%; width: 3px; margin-left: -1px; background: transparent; transition: background .12s; }
+.pane-grip:hover::after, .pane-grip.on::after, .pane-grip:focus-visible::after,
+.form-grip:hover::after, .form-grip.on::after, .form-grip:focus-visible::after { background: var(--accent); }
+.pane-grip:focus-visible, .form-grip:focus-visible { outline: none; }
+body.dragging, body.dragging * { cursor: col-resize !important; user-select: none !important; }
+body.dragging .side-pane, body.dragging .preview-box { pointer-events: none; }
+
+html body .editor, html body .editor.inline { grid-template-columns: var(--form-w) 11px minmax(0, 1fr); }
+html body .editor .form-col, html body .editor.inline .form-col { border-right: 0; }
+html body .editor.inline .form-col { padding: 0 12px 0 0; }
+html body .editor.inline .prev-col { padding: 0 0 0 12px; }
+html body .editor.no-sheet, html body .editor.inline.no-sheet { grid-template-columns: minmax(0, 560px); }
+html body .editor .prev-col { align-items: center; }
+@media (max-width: 860px) {
+  html body .editor:not(.inline) { grid-template-columns: minmax(0, 1fr); }
+  html body .editor:not(.inline) .form-grip { display: none; }
+}
+/* PC: 결석 줄은 [결석][시작][끝][일수] 한 줄 */
+@media (min-width: 861px) {
+  html body .editor.editor .period-row { grid-template-columns: 66px minmax(0, 1fr) 84px; }
+  html body .editor.editor .period-row.absent { grid-template-columns: 66px minmax(0, 1fr) minmax(0, 1fr) 52px; }
+  html body .editor.editor.editor .period-row.absent [data-f="absent.days"] { grid-column: auto; }
+}
+
+/* 편집기 안 묶음 제목: 신고서 위쪽 / 아래쪽 / 기록용 */
+.ed-part { margin: 18px 0 6px; padding-top: 12px; border-top: 1px solid var(--hairline); font: 600 12px/16px var(--font); color: var(--text-2); letter-spacing: .02em; }
+.ed-state .check { display: inline-flex; margin: 0 14px 6px 0; }
+.ed-state .hint { display: block; }
+html body .editor .actions { position: sticky; bottom: 0; background: var(--bg); padding: 10px 0; margin-top: 8px; border-top: 1px solid var(--hairline); z-index: 2; }
+
+/* 오른쪽 칸이 비었을 때: 어디서 무엇을 하는지 */
+.pane-empty { max-width: 460px; margin: 48px auto; color: var(--text); font: 400 15px/24px var(--font); }
+.pane-empty ul { padding-left: 18px; margin: 10px 0 0; }
+.pane-empty li { margin: 4px 0; }
+
+/* 신고서 출력 탭: 날짜 칸에 고르기 상자 */
+.row.pick .date { display: flex; gap: 8px; align-items: flex-start; }
+.row.pick .date input { margin-top: 3px; }
+html body .notice.v2 { max-width: 760px; }
 
 /* 설정·명렬표·관리의 구역 안 버튼은 회색 — 주 버튼(초록)은 화면에 하나만 */
 html body .card .btn.accent, html body.dark .card .btn.accent { background: var(--fill); color: var(--text); border-color: transparent; }

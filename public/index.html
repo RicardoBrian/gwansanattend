@@ -10,10 +10,10 @@
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <!-- 신고서 대체 글꼴: 굴림·함초롬돋움·함초롬바탕이 없는 기기용 -->
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nanum+Gothic:wght@400;700&family=Nanum+Myeongjo&display=swap">
-  <link rel="stylesheet" href="theme.css?v=2612020615">
-  <link rel="stylesheet" href="app.css?v=2612020615">
-  <link rel="stylesheet" href="sheet.css?v=2612020615">
-  <link rel="stylesheet" href="kaka-skin.css?v=2612020615">
+  <link rel="stylesheet" href="theme.css?v=2612020717">
+  <link rel="stylesheet" href="app.css?v=2612020717">
+  <link rel="stylesheet" href="sheet.css?v=2612020717">
+  <link rel="stylesheet" href="kaka-skin.css?v=2612020717">
 </head>
 <body>
 
@@ -56,10 +56,11 @@
 <!-- 모달 자리 -->
 <div class="modal-back hidden noprint" id="modal"><div class="modal-card" id="modalCard"></div></div>
 
-<!-- PC: 출결 기록 오른쪽 칸 — #app 밖에 두어, 목록이 다시 그려져도 고치던 신고서가 남는다 -->
+<!-- PC: 목록 오른쪽 칸 — #app 밖에 두어, 목록이 다시 그려져도 고치던 기록이 남는다 -->
 <aside class="side-pane hidden noprint" id="sidePane"></aside>
+<div class="pane-grip hidden noprint" id="paneGrip" role="separator" aria-orientation="vertical" aria-label="목록과 편집 칸 폭 조절" title="끌어서 폭 조절 · 두 번 누르면 처음대로"></div>
 
-<!-- 신고서 편집(전체 화면) -->
+<!-- 기록 편집(전체 화면: 폰·태블릿) -->
 <div class="editor hidden noprint" id="editor"></div>
 
 <!-- 인쇄할 때만 보인다 -->
@@ -67,7 +68,7 @@
 
 <div class="toast" id="toast"></div>
 
-<script src="privacy-notice.js?v=2612020615"></script>
-<script type="module" src="app.js?v=2612020615"></script>
+<script src="privacy-notice.js?v=2612020717"></script>
+<script type="module" src="app.js?v=2612020717"></script>
 </body>
 </html>

@@ -10,7 +10,7 @@
 - `public/firebase-config.js` Firebase 설정, `theme.css` 공통 디자인 사본.
 
 ## DB — Firebase `gwansan-work` (업무용 통합 프로젝트, 2026-11-09 전환)
-- 출결 데이터: `apps/attend/` 아래 — `allowed/{이메일}`, `requests/{uid}`, `logs`, `classes/{연도-학년-반}`(+ `guardians`, `records`, `reports`, `coteachers`).
+- 출결 데이터: `apps/attend/` 아래 — `allowed/{이메일}`, `requests/{uid}`, `logs`, `classes/{연도-학년-반}`(+ `guardians`, `entries`, `coteachers`). `entries` = 출결 기록 하나 = 신고서 한 장(2026-12부터, `entry.js`). 예전 `records`·`reports` 는 옮긴 뒤 백업으로 남아 있다(앱은 안 읽음).
 - 명렬표(이름·번호): 세 앱 공용 `years/{연도}/students/{연도-학년-반-번호}` — 학생 관리 사이트(students.kakainfo.com)·봉사 앱도 쓴다. 출결 화면에는 `store.js` 가 예전 모양 `{no, name, koName, guardian}` 으로 바꿔 넘긴다.
 - 보호자명: 반 아래 `guardians/{학생ID}` — **그 반 담임만** 읽는다(관리자도 못 봄).
 - 담임 확인은 `ownerEmail`(이메일). uid 는 프로젝트마다 달라서 쓰지 않는다.
