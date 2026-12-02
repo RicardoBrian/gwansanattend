@@ -18,7 +18,7 @@
  *     reports/{자동ID}                       결석신고서
  *   apps/attend/logs/{자동ID}               접속 기록
  */
-import { db, auth } from './firebase-config.js?v=2611170738';
+import { db, auth } from './firebase-config.js?v=2612020615';
 
 const A = 'apps/attend';
 import {

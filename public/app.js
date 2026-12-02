@@ -7,17 +7,17 @@
  * 데이터는 Firestore onSnapshot으로 구독한다. 다른 기기(폰)에서 고친 내용이
  * 새로고침 없이 바로 반영되고, 화면은 "상태 → 다시 그리기" 한 방향으로만 간다.
  */
-import { CONFIGURED } from './firebase-config.js?v=2611170738';
-import * as store from './store.js?v=2611170738';
-import { renderSheet } from './form.js?v=2611170738';
-import { decodeCsv, parseRoster, TEMPLATE } from './csv.js?v=2611170738';
+import { CONFIGURED } from './firebase-config.js?v=2612020615';
+import * as store from './store.js?v=2612020615';
+import { renderSheet } from './form.js?v=2612020615';
+import { decodeCsv, parseRoster, TEMPLATE } from './csv.js?v=2612020615';
 import { nextSchoolDay,
   today, shortLabel, countSchoolDays, offReason, addDays, isDateStr, schoolYearOf, HOLIDAYS, nowHour,
-} from './dates.js?v=2611170738';
+} from './dates.js?v=2612020615';
 import {
   KINDS, ITEM_KEYS, CONFIRM_METHODS,
-  needsReport, typeLabel, periodParts, joinPeriod, periodLabel, emptyRecord, normalizeRecord, emptyReport, reportFromRecords, groupForReports, reportPatchFromRecords,
-} from './model.js?v=2611170738';
+  needsReport, typeLabel, periodParts, joinPeriod, periodLabel, emptyRecord, normalizeRecord, emptyReport, reportFromRecords, groupForReports, reportPatchFromRecords, joinsReport,
+} from './model.js?v=2612020615';
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -85,7 +85,7 @@ document.addEventListener('keydown', e => {
   const setDark = on => { document.body.classList.toggle('dark', on); try { localStorage.setItem('gwansanattend.dark', on ? '1' : '0'); } catch {} };
   let saved = null;
   try { saved = localStorage.getItem('gwansanattend.dark'); } catch {}
-  setDark(saved === '1');
+  setDark(saved ? saved === '1' : !!window.matchMedia?.('(prefers-color-scheme: dark)').matches);
   $('darkToggle').onclick = () => setDark(!document.body.classList.contains('dark'));
 }
 
@@ -130,6 +130,20 @@ if (!CONFIGURED) {
 } else {
   store.watchAuth(onAuth);
 }
+
+/** 머리글: 명렬표·설정·관리는 가끔 쓰는 곳이라 탭 대신 오른쪽 아이콘으로 */
+function syncNav() {
+  const inClass = !!S.cls && !!S.user;
+  $('navStudents').classList.toggle('hidden', !inClass);
+  $('navSettings').classList.toggle('hidden', !inClass);
+  $('navAdmin').classList.toggle('hidden', !S.admin || !(inClass || S.adminOnly));
+  for (const id of ['navStudents', 'navSettings', 'navAdmin']) $(id).setAttribute('aria-current', S.tab === $(id).dataset.go ? 'page' : 'false');
+  const n = S.requests.length;
+  $('navAdmin').classList.toggle('has-dot', n > 0);
+  $('navAdmin').dataset.tip = n ? `관리 (승인 대기 ${n})` : '관리';
+}
+for (const id of ['navStudents', 'navSettings', 'navAdmin']) $(id).onclick = () => { S.tab = $(id).dataset.go; render(); };
+$('navHome').onclick = () => { if (S.cls) { S.tab = 'records'; render(); } };
 
 $('btnLogout').onclick = async () => {
   await store.signOut();
@@ -188,8 +202,7 @@ function renderLogin() {
   app.innerHTML = `
     <div class="auth-card">
       <div class="auth-head">
-        <img class="auth-logo" src="logo.png" alt="">
-        <div class="auth-word">출결 관리</div>
+        <span class="at-logo">출결<i></i></span>
         <div class="auth-sub">출결 기록 · 결석신고서 출력</div>
       </div>
       <button class="auth-btn" id="btnLogin">Google 계정으로 로그인</button>
@@ -375,10 +388,9 @@ WIDE.addEventListener('change', () => render());
 const TABS = [
   ['records', '출결 기록'],
   ['reports', '신고서'],
-  ['students', '명렬표'],
-  ['settings', '설정'],
-  ['admin', '관리'],
 ];
+/** 머리글 아이콘으로 여는 곳: 탭 줄 아래 제목만 */
+const SECTION = { students: '명렬표', settings: '설정', admin: '관리' };
 
 /** 아직 만들지 않은 신고서 장수(이어진 기록은 한 장) — 탭 배지와 안내 문구가 같은 숫자를 쓴다 */
 function todoCount() {
@@ -391,6 +403,7 @@ function render() {
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
+    syncNav();
     if (!S.cls) {
       // 담임 반이 없는 관리자: 관리 탭만
       if (S.adminOnly) { app.innerHTML = '<div id="tabBody"></div>'; S.tab = 'admin'; renderAdmin($('tabBody')); }
@@ -401,7 +414,7 @@ function render() {
     const wide = WIDE.matches;
     if (wide && S.tab === 'reports') S.tab = 'records';
     const tabs = TABS
-      .filter(([k]) => (k !== 'admin' || S.admin) && !(wide && k === 'reports'))
+      .filter(([k]) => !(wide && k === 'reports'))
       .map(([k, label]) => [k, wide && k === 'records' ? '출결 · 신고서' : label]);
     const badgeOn = wide ? 'records' : 'reports';
     const split = wide && S.tab === 'records';
@@ -410,8 +423,9 @@ function render() {
     if (!split && E?.inline) { E = null; S.focus = null; }
     app.innerHTML = `
       <div class="tabs">${tabs.map(([k, label]) => `
-        <button class="tab ${S.tab === k ? 'on' : ''}" data-tab="${k}">${label}${k === badgeOn && n ? ` <span class="badge" title="아직 만들지 않은 신고서">${n}</span>` : ''}${k === 'admin' && S.requests.length ? ` <span class="badge" title="승인 대기">${S.requests.length}</span>` : ''}</button>`).join('')}
+        <button class="tab ${S.tab === k ? 'on' : ''}" data-tab="${k}" aria-selected="${S.tab === k}">${label}${k === badgeOn && n ? ` <span class="badge" title="아직 만들지 않은 신고서">${n}</span>` : ''}</button>`).join('')}
       </div>
+      ${SECTION[S.tab] ? `<h1 class="page-title">${SECTION[S.tab]}</h1>` : ''}
       <div id="tabBody"></div>`;
     app.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { S.tab = b.dataset.tab; render(); });
     const body = $('tabBody');
@@ -499,6 +513,7 @@ function renderRecords(body) {
       <span class="grow"></span>
       <select class="inp" id="fNo">${`<option value="">전체 학생</option>` + S.students.map(s => `<option value="${s.no}" ${String(s.no) === String(S.filterNo) ? 'selected' : ''}>${esc(studentLabel(s))}</option>`).join('')}</select>
       <label class="check" style="margin:0;" title="신고서·서류·나이스 중 처리 안 된 것이 있는 기록만"><input type="checkbox" id="fTodo" ${S.todoOnly ? 'checked' : ''}>미처리만</label>
+      <button class="k-ibtn k-ibtn--end" id="btnExport" data-tip="이 목록 엑셀(CSV)로 받기" aria-label="이 목록 엑셀(CSV)로 받기" ${list.length ? '' : 'disabled'}><svg width="18" height="18"><use href="#ic-download"/></svg></button>
     </div>
     ${groups.length ? `<div class="notice">
       <span><b>신고서 ${groups.length}장</b>을 아직 만들지 않았습니다 <span class="hint">(${S.month === 'all' ? '전체 기간' : '이 달'})</span></span>
@@ -518,6 +533,7 @@ function renderRecords(body) {
   $('fNo').onchange = e => { S.filterNo = e.target.value; render(); };
   $('fTodo').onchange = e => { S.todoOnly = e.target.checked; render(); };
   $('btnNewRec').onclick = () => openRecord(null);
+  $('btnExport').onclick = () => exportRecords(list);
   $('btnBulk')?.addEventListener('click', () => makeGroups(groups));
   $('btnSelClear')?.addEventListener('click', () => { S.recSel.clear(); render(); });
   $('btnSelMake')?.addEventListener('click', makeFromSelection);
@@ -551,16 +567,36 @@ function renderRecords(body) {
   });
 }
 
+/** 지금 보이는 기록 목록을 CSV로 받는다(엑셀에서 바로 열리게 BOM을 붙인다). */
+function exportRecords(list) {
+  const cell = v => { const t = String(v ?? ''); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  const head = ['번호', '이름', '구분', '종류', '시작일', '종료일', '일수', '교시', '사유', '첨부 서류', '서류 제출', '나이스 입력', '신고서', '보호자 확인', '확인 날짜', '대화자'];
+  const rows = list.map(r => [
+    r.no, r.name, r.cause, r.kind, r.start, r.kind === '결석' ? (r.end || r.start) : '', r.kind === '결석' ? (r.days ?? '') : '',
+    r.kind === '결석' ? '' : periodLabel(r), r.reason, (r.docs || []).join(', '), r.docs?.length ? (r.docsIn ? 'O' : 'X') : '',
+    r.neis ? 'O' : 'X', needsReport(r.cause) ? (r.reportId ? 'O' : 'X') : '', r.method === '기타' ? (r.methodEtc || '기타') : r.method,
+    r.confirmDate, r.talker,
+  ]);
+  const csv = '\ufeff' + [head, ...rows].map(x => x.map(cell).join(',')).join('\r\n');
+  const span = S.month === 'all' ? '전체' : S.month;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = `출결기록_${S.cls.grade}-${S.cls.cls}_${span}${S.filterNo ? `_${S.filterNo}번` : ''}.csv`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast(`${list.length}건을 받았습니다.`);
+}
+
 function recordRow(r) {
   const detail = r.kind === '결석' ? `${r.days ?? '?'}일` : periodLabel(r);
   const reportChip = !needsReport(r.cause) ? ''
     : r.reportId && S.reports.some(p => p.id === r.reportId)
-      ? `<button class="chip ok" data-report title="신고서 열기"><svg width="12" height="12"><use href="#ic-doc"/></svg>신고서 ✓</button>`
+      ? `<button class="chip ok" data-report title="신고서 열기"><svg width="12" height="12"><use href="#ic-check"/></svg>신고서</button>`
       : '<button class="chip todo" data-report title="이 기록(이어진 기록 포함)으로 신고서 작성"><svg width="12" height="12"><use href="#ic-doc"/></svg>신고서 작성</button>';
   const selBox = needsReport(r.cause) && !r.reportId
     ? `<input type="checkbox" data-sel title="신고서 한 장으로 묶을 기록 선택" ${S.recSel.has(r.id) ? 'checked' : ''}>` : '';
   const docsChip = r.docs?.length
-    ? `<button class="chip ${r.docsIn ? 'ok' : 'todo'}" data-docs title="눌러서 제출 여부 바꾸기">${r.docsIn ? '서류 ✓' : '서류 미제출'}</button>` : '';
+    ? `<button class="chip ${r.docsIn ? 'ok' : 'todo'}" data-docs title="눌러서 제출 여부 바꾸기">${r.docsIn ? '<svg width="12" height="12"><use href="#ic-check"/></svg>서류' : '서류 미제출'}</button>` : '';
   return `
     <div class="row rec${WIDE.matches && S.focus === r.id ? ' on' : ''}" data-id="${esc(r.id)}" ${WIDE.matches ? 'title="누르면 오른쪽에서 신고서, 두 번 누르면 기록 수정"' : ''}>
       <span class="date">${rangeLabel(r)}</span>
@@ -569,7 +605,7 @@ function recordRow(r) {
         <div class="sub">${esc(r.reason || '사유 없음')}${r.docs?.length ? ' · ' + esc(r.docs.join(', ')) : ''}${r.memo ? ' · ' + esc(r.memo) : ''}</div>
       </div>
       <div class="flags">${selBox}${docsChip}${reportChip}
-        <button class="chip ${r.neis ? 'ok' : ''}" data-neis title="눌러서 나이스 입력 여부 바꾸기">${r.neis ? '나이스 ✓' : '나이스 미입력'}</button>
+        <button class="chip ${r.neis ? 'ok' : ''}" data-neis title="눌러서 나이스 입력 여부 바꾸기">${r.neis ? '<svg width="12" height="12"><use href="#ic-check"/></svg>나이스' : '나이스 미입력'}</button>
       </div>
     </div>`;
 }
@@ -627,7 +663,7 @@ function openRecord(existing) {
     <div class="field" style="margin-bottom:0;"><span class="lab">첨부 서류</span>
       <textarea class="inp" id="rDocs" rows="2" maxlength="400" placeholder="예: 진료확인서 / 담임확인서(상기명 학생은 …)">${esc((r.docs || []).join(', '))}</textarea></div>
     </section>` : ''}
-    ${existing?.reportId ? '<p class="hint">이 기록으로 만든 신고서가 있습니다. 기록을 고쳐도 신고서는 따로 고쳐야 합니다.</p>' : ''}
+    ${existing?.reportId ? '<p class="hint">이 기록으로 만든 신고서가 있습니다. 저장하면 신고서의 구분·기간·사유도 같이 바뀝니다.</p>' : ''}
     <div class="actions">
       ${existing ? '<button class="btn danger left" id="rDel">삭제</button>' : ''}
       <button class="btn" id="rCancel">취소</button>
@@ -728,9 +764,13 @@ function openRecord(existing) {
     q('#rDel')?.addEventListener('click', async () => {
       const linked = existing.reportId && S.reports.some(p => p.id === existing.reportId);
       if (!confirm(`${existing.name} ${rangeLabel(existing).replace('<br>', '')} ${typeLabel(existing)} 기록을 삭제할까요?`
-        + (linked ? '\n\n이 기록으로 만든 신고서는 지워지지 않으니, 필요 없으면 신고서 탭에서 따로 지우세요.' : ''))) return;
-      try { await store.deleteRecord(S.cls.id, existing.id); closeModal(); toast('삭제했습니다.'); }
-      catch (e) { fail(e); }
+        + (linked ? '\n\n연결된 신고서에서는 이 날짜만 빠집니다(신고서는 남습니다).' : ''))) return;
+      try {
+        await store.deleteRecord(S.cls.id, existing.id);
+        const { note } = await relinkRecord(existing, { deleted: true });
+        closeModal();
+        toast('삭제했습니다.' + (note ? ` ${note}` : ''));
+      } catch (e) { fail(e); }
     });
     const save = async thenReport => {
       read(root);
@@ -742,11 +782,15 @@ function openRecord(existing) {
       if (rec.kind === '결석' && (rec.days === '' || rec.days == null)) rec.days = countSchoolDays(rec.start, rec.end, offDays());
       try {
         const id = await store.saveRecord(S.cls.id, rec);
-        const synced = await syncReportFromRecord({ ...rec, id });
+        const { note, reportId } = await relinkRecord({ ...rec, id });
         closeModal();
         const moved = showMonthOf(rec.start, rec.end, rec.no);
-        toast((synced ? '저장했습니다. 연결된 신고서도 맞췄습니다.' : '저장했습니다.') + (moved ? ` ${moved}` : ''));
-        if (thenReport) editForRecord({ ...rec, id });
+        toast(['저장했습니다.', note, moved].filter(Boolean).join(' '));
+        if (thenReport) {
+          const rep = reportId && S.reports.find(p => p.id === reportId);
+          if (rep) openEditor({ ...rep, recordIds: [...new Set([...(rep.recordIds || []), id])] }, [], { focus: id });
+          else editForRecord({ ...rec, id, reportId: null });
+        }
       } catch (e) { fail(e); }
     };
     q('#rSave').onclick = () => save(false);
@@ -757,18 +801,56 @@ function openRecord(existing) {
   draw();
 }
 
-/** 기록을 고쳤을 때 연결된 신고서의 구분·기간·사유를 기록에 맞춘다. 맞췄으면 true. */
-async function syncReportFromRecord(rec) {
-  const rep = rec.reportId && S.reports.find(p => p.id === rec.reportId);
-  if (!rep) return false;
-  const ids = new Set(rep.recordIds || []);
-  const recs = S.records.filter(x => ids.has(x.id) && x.id !== rec.id).concat(rec.id && ids.has(rec.id) ? [rec] : []);
-  if (!recs.length) return false;
-  const student = S.students.find(s => s.no === rep.no);
-  const patch = reportPatchFromRecords(recs, { student, offDays: offDays() });
-  if (!patch) return false;
-  try { await store.saveReport(S.cls.id, { ...rep, ...patch }, rep.recordIds || []); return true; }
-  catch (e) { console.warn(e); return false; }
+/**
+ * 기록을 저장·삭제한 뒤 신고서 연결을 다시 맞춘다 — 신고서는 늘 기록을 따라간다.
+ * - 연결된 신고서가 있고 같은 학생·질병/출석인정이면: 그 신고서의 구분·기간·사유를 기록에 맞춘다.
+ * - 학생이 바뀌었거나 미인정·기타가 됐거나 지워졌으면: 그 신고서에서 뺀다(남은 기록으로 다시 맞춤).
+ * - 신고서가 없는 질병·출석인정 기록이 이미 있는 신고서와 이어지면(다음 수업일 이내): 그 신고서에 붙인다.
+ * 기록이 하나도 안 남은 신고서는 지우지 않고 "기록 없는 신고서"로 둔다(이미 출력했을 수 있어서).
+ * @returns {{ note: string, reportId: string|null }}
+ */
+async function relinkRecord(rec, { deleted = false } = {}) {
+  const recs = S.records.filter(x => x.id !== rec.id).concat(deleted ? [] : [rec]);
+  const byId = new Map(recs.map(x => [x.id, x]));
+  const linked = p => (p.recordIds || []).filter(id => id !== rec.id && byId.has(id)).map(id => byId.get(id));
+  const notes = [];
+  let reportId = null;
+  try {
+    const old = rec.reportId && S.reports.find(p => p.id === rec.reportId);
+    if (old) {
+      const others = linked(old);
+      const stay = !deleted && needsReport(rec.cause) && rec.no === old.no;
+      await saveReportWith(old, stay ? [...others, rec] : others, byId);
+      if (stay) { reportId = old.id; notes.push('연결된 신고서도 맞췄습니다.'); }
+      else notes.push(others.length ? '연결된 신고서에서 이 기록을 뺐습니다.' : '연결된 신고서에 남은 기록이 없어 신고서만 남겼습니다.');
+    }
+    if (!deleted && !reportId && needsReport(rec.cause)) {
+      const target = S.reports.find(p => p.id !== old?.id && p.no === rec.no && joinsReport(rec, linked(p), offDays()));
+      if (target) {
+        await saveReportWith(target, [...linked(target), rec], byId);
+        reportId = target.id;
+        notes.push('이어지는 신고서에 합쳤습니다.');
+      }
+    }
+  } catch (e) {
+    console.warn(e);
+    notes.push('신고서를 맞추지 못했습니다. 신고서를 열어 확인하세요.');
+  }
+  return { note: notes.join(' '), reportId };
+}
+
+/** 신고서를 이 기록들로 다시 맞춰 저장한다. 작성일·확인서 날짜는 자동 값 그대로였을 때만 따라 옮긴다. */
+async function saveReportWith(rep, recs, byId) {
+  let next = { ...rep, recordIds: recs.map(x => x.id) };
+  const patch = recs.length && reportPatchFromRecords(recs, { student: byNo(rep.no), offDays: offDays() });
+  if (patch) {
+    next = { ...next, ...patch };
+    const before = autoDates(rep), after = autoDates(next);
+    if (rep.written === before.written) next.written = after.written;
+    if (rep.confirmedOn === nextSchoolDay(rep.written, offDays())) next.confirmedOn = nextSchoolDay(next.written, offDays());
+  }
+  // 지워진 기록은 연결 해제 대상에서 뺀다(없는 문서를 고치면 묶음 전체가 거절된다)
+  await store.saveReport(S.cls.id, next, (rep.recordIds || []).filter(id => byId.has(id)));
 }
 
 // ── 신고서 탭 ───────────────────────────────────────
@@ -1060,6 +1142,8 @@ function openEditor(rep, warnings = [], { focus = null } = {}) {
   const { createdAt, updatedAt: _updatedAt, ...rest } = rep;
   const r = structuredClone({ ...emptyReport(), ...rest, items: { ...emptyReport().items, ...(rest.items || {}) } });
   if (createdAt) r.createdAt = createdAt;
+  // 지워진 기록 연결은 버린다 — 남아 있으면 구분·기간 칸이 잠긴 채 열려 고칠 수 없다
+  if (S.loaded.records) r.recordIds = (r.recordIds || []).filter(id => S.records.some(x => x.id === id));
   const a = r.items.absent;
   const auto = autoDates(r);
   if (!rep.id && !(rep.recordIds || []).length) Object.assign(r, auto);  // 기록 없이 만드는 빈 신고서는 오늘(수업일) 기준

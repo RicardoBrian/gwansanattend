@@ -4,7 +4,7 @@
  * 필드 이름과 허용값은 firestore.rules의 검증과 일치해야 한다.
  * 여기서 바꾸면 규칙도 같이 바꾼다.
  */
-import { countSchoolDays, nextSchoolDay, today as todayStr } from './dates.js?v=2611170738';
+import { countSchoolDays, nextSchoolDay, today as todayStr } from './dates.js?v=2612020615';
 
 /** 나이스 출결 구분: 4종류 × 4사유 = 16유형 */
 export const KINDS = ['결석', '지각', '조퇴', '결과'];
@@ -207,6 +207,17 @@ export function groupForReports(records, offDays = []) {
     if (end > gEnd) gEnd = end;
   }
   return groups;
+}
+
+/**
+ * 기록 하나를 이미 있는 신고서(그 신고서의 기록들)에 붙여도 한 장으로 이어지는지.
+ * "한 번에 만들기"와 같은 기준(같은 학생·같은 구분·다음 수업일 이내, 지각·조퇴·결과 칸은 하나씩)을 쓴다.
+ * (예: 3/5 결석 신고서가 있는데 3/6 결석을 새로 적음 → 그 신고서에 붙는다)
+ */
+export function joinsReport(rec, reportRecs, offDays = []) {
+  if (!reportRecs.length || !needsReport(rec.cause)) return false;
+  const all = [...reportRecs.filter(x => x.id !== rec.id), rec].map(x => ({ ...x, reportId: null }));
+  return groupForReports(all, offDays).length === 1;
 }
 
 /** 체크된 칸으로 위 문장 "( 결석 · 지각 · 조퇴 · 결과 )"의 동그라미를 정한다. */

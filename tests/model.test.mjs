@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { reportFromRecords, circledKinds, needsReport } from '../public/model.js';
+import { reportFromRecords, circledKinds, needsReport, joinsReport } from '../public/model.js';
 import { readFileSync } from 'node:fs';
 import { renderSheet, layoutAttach, HB_FAMILY } from '../public/form.js';
 
@@ -168,4 +168,20 @@ test('신고서: 영어이름(한글이름)은 성명 자리에만, 서명란은
   assert.ok(renderSheet({ ...report, grade: 2, cls: 1 }, { stamp: png }).includes(`href="${png}"`));
   assert.ok(!renderSheet({ ...report, grade: 2, cls: 1 }, { stamp: 'javascript:alert(1)' }).includes('<image'));
   assert.ok(!renderSheet({ ...report, grade: 2, cls: 1 }, { stamp: 'data:image/png;base64,AA"onload="x' }).includes('<image'));
+});
+
+test('이어지는 기록은 있는 신고서에 붙고, 떨어지거나 다른 학생·구분이면 안 붙는다', () => {
+  const have = [rec({ id: 'a', start: '2026-03-10', end: '2026-03-10', reportId: 'p' })];
+  assert.equal(joinsReport(rec({ id: 'b', start: '2026-03-11', end: '2026-03-11' }), have), true);   // 다음 날
+  assert.equal(joinsReport(rec({ id: 'b', start: '2026-03-13', end: '2026-03-13' }), [rec({ id: 'a', start: '2026-03-12', end: '2026-03-12' })]), true);
+  assert.equal(joinsReport(rec({ id: 'b', start: '2026-03-16', end: '2026-03-16' }), [rec({ id: 'a', start: '2026-03-13', end: '2026-03-13' })]), true); // 금→월
+  assert.equal(joinsReport(rec({ id: 'b', start: '2026-03-17', end: '2026-03-17' }), have), false);  // 떨어짐
+  assert.equal(joinsReport(rec({ id: 'b', no: 3, start: '2026-03-11', end: '2026-03-11' }), have), false);
+  assert.equal(joinsReport(rec({ id: 'b', cause: '출석인정', start: '2026-03-11', end: '2026-03-11' }), have), false);
+  assert.equal(joinsReport(rec({ id: 'b', cause: '미인정', start: '2026-03-11', end: '2026-03-11' }), have), false);
+  assert.equal(joinsReport(rec({ id: 'b', start: '2026-03-11' }), []), false);                       // 기록 없는 신고서
+  // 조퇴 칸은 하나 — 조퇴가 이미 있으면 다음 날 조퇴는 새 장
+  const early = [rec({ id: 'a', kind: '조퇴', start: '2026-03-10', period: '5', days: null })];
+  assert.equal(joinsReport(rec({ id: 'b', kind: '조퇴', start: '2026-03-11', period: '3', days: null }), early), false);
+  assert.equal(joinsReport(rec({ id: 'b', kind: '결과', start: '2026-03-11', period: '3', days: null }), early), true);
 });
